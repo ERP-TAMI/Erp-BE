@@ -14,6 +14,7 @@ import {
   EMAIL_CLAIM_LEASE_MINUTES,
   EMAIL_PENDING_GRACE_MINUTES,
   EMAIL_RETRY_BATCH_SIZE,
+  EMAIL_RETRY_MAX_AGE_HOURS,
   MAX_EMAIL_DELIVERY_ATTEMPTS,
   buildNextAttemptSql,
 } from './notification-delivery.constants';
@@ -192,6 +193,9 @@ export class NotificationsService {
           ],
         })
         .andWhere('d.attemptCount < :max', { max: MAX_EMAIL_DELIVERY_ATTEMPTS })
+        .andWhere(
+          `d.createdAt > now() - interval '${EMAIL_RETRY_MAX_AGE_HOURS} hours'`,
+        )
         .andWhere(
           `COALESCE(d.nextAttemptAt, d.createdAt + interval '${EMAIL_PENDING_GRACE_MINUTES} minutes') <= now()`,
         )

@@ -4,7 +4,10 @@ export const EMAIL_RETRY_BACKOFF_MINUTES = [1, 5, 15, 60] as const;
 export const EMAIL_PENDING_GRACE_MINUTES = 2;
 // A claimed row is re-claimable after this lease, so a crash mid-send self-heals.
 export const EMAIL_CLAIM_LEASE_MINUTES = 5;
-export const EMAIL_RETRY_BATCH_SIZE = 20;
+// Serial sends at up to ~30s each (SMTP timeouts) must finish inside the lease.
+export const EMAIL_RETRY_BATCH_SIZE = 5;
+// Rows older than this are never retried (stops a first deploy replaying old backlog).
+export const EMAIL_RETRY_MAX_AGE_HOURS = 24;
 
 // "attempt_count" in an UPDATE refers to the pre-increment value.
 export function buildNextAttemptSql(): string {

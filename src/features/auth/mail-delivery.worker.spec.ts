@@ -86,6 +86,18 @@ describe('MailDeliveryWorker', () => {
     );
   });
 
+  it('does not mark a delivered mail failed when saving "sent" fails', async () => {
+    notifications.claimDueEmailDeliveries.mockResolvedValue(['delivery-1']);
+    notifications.getEmailDeliveryContexts.mockResolvedValue([context()]);
+    notifications.recordEmailDeliverySent.mockRejectedValue(new Error('db'));
+
+    await worker.runOnce();
+
+    expect(mail.sendTemporaryAccountLockEmail).toHaveBeenCalledTimes(1);
+    expect(notifications.recordEmailDeliverySent).toHaveBeenCalledTimes(2);
+    expect(notifications.recordEmailDeliveryFailed).not.toHaveBeenCalled();
+  });
+
   it('strips the reason prefix when resending an admin lock mail', async () => {
     notifications.claimDueEmailDeliveries.mockResolvedValue(['delivery-1']);
     notifications.getEmailDeliveryContexts.mockResolvedValue([

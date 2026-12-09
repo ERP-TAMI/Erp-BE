@@ -64,7 +64,6 @@ export class MailDeliveryWorker {
         return;
       }
       await this.send(context);
-      await this.notifications.recordEmailDeliverySent(context.deliveryId);
     } catch (error) {
       try {
         await this.notifications.recordEmailDeliveryFailed(
@@ -76,7 +75,22 @@ export class MailDeliveryWorker {
           `Delivery ${context.deliveryId} failed status could not be saved`,
         );
       }
+      return;
     }
+    await this.recordSent(context.deliveryId);
+  }
+
+  // The mail is already out: a failed status write must never schedule a resend.
+  private async recordSent(deliveryId: string): Promise<void> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await this.notifications.recordEmailDeliverySent(deliveryId);
+        return;
+      } catch {
+        // retry once, then give up below
+      }
+    }
+    this.logger.error(`Delivery ${deliveryId} sent status could not be saved`);
   }
 
   // A lock mail is meaningless once the lock no longer applies.
