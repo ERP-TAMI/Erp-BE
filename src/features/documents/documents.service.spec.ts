@@ -131,6 +131,7 @@ describe('DocumentsService', () => {
       getPresignedPutUrl: jest.fn().mockResolvedValue('https://s3.example/put'),
       getPresignedGetUrl: jest.fn(),
       deleteObject: jest.fn(),
+      putObject: jest.fn(),
       copyObject: jest.fn(),
       headObject: jest.fn().mockResolvedValue({ exists: true, sizeBytes: 100 }),
       getObjectHead: jest.fn().mockResolvedValue(Buffer.from('%PDF-1.5')),

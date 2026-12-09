@@ -340,6 +340,7 @@ describe('PurchaseOrdersService', () => {
       getPresignedPutUrl: jest.fn().mockResolvedValue('https://s3.example/put'),
       getPresignedGetUrl: jest.fn().mockResolvedValue('https://s3.example/get'),
       deleteObject: jest.fn(),
+      putObject: jest.fn(),
       copyObject: jest.fn().mockResolvedValue(undefined),
       headObject: jest.fn().mockResolvedValue({ exists: true }),
       getObjectBuffer: jest
