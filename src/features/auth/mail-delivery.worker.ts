@@ -6,6 +6,14 @@ import {
 } from '../notifications/notifications.service';
 import { SmtpMailService } from './smtp-mail.service';
 
+// Admin lock writes the notification and users.manually_locked_at in one transaction.
+const SUPERSEDED_TOLERANCE_MS = 60_000;
+
+type Plan =
+  | { skip: string }
+  | { temporaryLock: { lockedAt: Date; lockoutUntil: Date } }
+  | { adminLockReason: string };
+
 @Injectable()
 export class MailDeliveryWorker {
   private readonly logger = new Logger(MailDeliveryWorker.name);
@@ -55,20 +63,21 @@ export class MailDeliveryWorker {
 
   private async deliver(context: EmailDeliveryContext): Promise<void> {
     try {
-      const skipReason = this.skipReason(context);
-      if (skipReason) {
+      const plan = this.plan(context);
+      if ('skip' in plan) {
         await this.notifications.recordEmailDeliverySkipped(
           context.deliveryId,
-          skipReason,
+          plan.skip,
         );
         return;
       }
-      await this.send(context);
+      await this.send(context, plan);
     } catch (error) {
       try {
         await this.notifications.recordEmailDeliveryFailed(
           context.deliveryId,
           error,
+          { attemptCounted: true },
         );
       } catch {
         this.logger.error(
@@ -84,7 +93,9 @@ export class MailDeliveryWorker {
   private async recordSent(deliveryId: string): Promise<void> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        await this.notifications.recordEmailDeliverySent(deliveryId);
+        await this.notifications.recordEmailDeliverySent(deliveryId, {
+          attemptCounted: true,
+        });
         return;
       } catch {
         // retry once, then give up below
@@ -93,44 +104,67 @@ export class MailDeliveryWorker {
     this.logger.error(`Delivery ${deliveryId} sent status could not be saved`);
   }
 
-  // A lock mail is meaningless once the lock no longer applies.
-  private skipReason(context: EmailDeliveryContext): string | null {
+  // Decide from the event's own data, not just the user's current state, so a
+  // retry never sends an outdated lock or one superseded by a newer lock.
+  private plan(context: EmailDeliveryContext): Plan {
     switch (context.eventCode) {
-      case NotificationsService.ACCOUNT_TEMPORARILY_LOCKED_EVENT_CODE:
-        return !context.lockoutUntil ||
-          context.lockoutUntil.getTime() <= Date.now()
-          ? 'Temporary lock already expired'
-          : null;
-      case NotificationsService.ACCOUNT_LOCKED_EVENT_CODE:
-        return context.manuallyLockedAt ? null : 'Account no longer locked';
+      case NotificationsService.ACCOUNT_TEMPORARILY_LOCKED_EVENT_CODE: {
+        const lock = NotificationsService.parseTemporaryLockBody(context.body);
+        if (!lock) {
+          return { skip: 'Unreadable temporary lock notification' };
+        }
+        if (lock.lockoutUntil.getTime() <= Date.now()) {
+          return { skip: 'Temporary lock already expired' };
+        }
+        if (
+          !context.lockoutUntil ||
+          Math.abs(
+            context.lockoutUntil.getTime() - lock.lockoutUntil.getTime(),
+          ) > 1000
+        ) {
+          return { skip: 'Temporary lock lifted or superseded' };
+        }
+        return { temporaryLock: lock };
+      }
+      case NotificationsService.ACCOUNT_LOCKED_EVENT_CODE: {
+        if (!context.manuallyLockedAt) {
+          return { skip: 'Account no longer locked' };
+        }
+        if (
+          context.manuallyLockedAt.getTime() -
+            context.notificationCreatedAt.getTime() >
+          SUPERSEDED_TOLERANCE_MS
+        ) {
+          return { skip: 'Lock superseded by a newer lock' };
+        }
+        const prefix = NotificationsService.ACCOUNT_LOCKED_BODY_PREFIX;
+        return {
+          adminLockReason: context.body.startsWith(prefix)
+            ? context.body.slice(prefix.length)
+            : context.body,
+        };
+      }
       default:
-        return `Unsupported event ${context.eventCode}`;
+        return { skip: `Unsupported event ${context.eventCode}` };
     }
   }
 
-  private async send(context: EmailDeliveryContext): Promise<void> {
-    if (
-      context.eventCode ===
-      NotificationsService.ACCOUNT_TEMPORARILY_LOCKED_EVENT_CODE
-    ) {
+  private async send(
+    context: EmailDeliveryContext,
+    plan: Exclude<Plan, { skip: string }>,
+  ): Promise<void> {
+    if ('temporaryLock' in plan) {
       await this.mail.sendTemporaryAccountLockEmail({
         email: context.email,
         fullName: context.fullName,
-        lockedAt: context.notificationCreatedAt,
-        lockoutUntil: context.lockoutUntil!,
+        ...plan.temporaryLock,
       });
       return;
     }
     await this.mail.sendAccountLockedEmail({
       email: context.email,
       fullName: context.fullName,
-      reason: context.body.startsWith(
-        NotificationsService.ACCOUNT_LOCKED_BODY_PREFIX,
-      )
-        ? context.body.slice(
-            NotificationsService.ACCOUNT_LOCKED_BODY_PREFIX.length,
-          )
-        : context.body,
+      reason: plan.adminLockReason,
     });
   }
 }

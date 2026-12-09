@@ -5,22 +5,39 @@ import {
 import { MailDeliveryWorker } from './mail-delivery.worker';
 import { SmtpMailService } from './smtp-mail.service';
 
+const COUNTED = { attemptCounted: true };
 const future = () => new Date(Date.now() + 10 * 60 * 1000);
 
 function context(
   overrides: Partial<EmailDeliveryContext> = {},
 ): EmailDeliveryContext {
+  const lockedAt = new Date('2026-01-01T00:00:00Z');
+  const lockoutUntil = overrides.lockoutUntil ?? future();
   return {
     deliveryId: 'delivery-1',
     eventCode: NotificationsService.ACCOUNT_TEMPORARILY_LOCKED_EVENT_CODE,
-    body: 'x',
-    notificationCreatedAt: new Date('2026-01-01T00:00:00Z'),
+    body: `Khóa từ ${lockedAt.toISOString()} đến ${lockoutUntil.toISOString()}`,
+    notificationCreatedAt: lockedAt,
     email: 'user@example.com',
     fullName: 'User',
-    lockoutUntil: future(),
+    lockoutUntil,
     manuallyLockedAt: null,
     ...overrides,
   };
+}
+
+function adminLock(
+  overrides: Partial<EmailDeliveryContext> = {},
+): EmailDeliveryContext {
+  const createdAt = new Date('2026-01-01T00:00:00Z');
+  return context({
+    eventCode: NotificationsService.ACCOUNT_LOCKED_EVENT_CODE,
+    body: 'Lý do: Vi phạm chính sách',
+    notificationCreatedAt: createdAt,
+    manuallyLockedAt: createdAt,
+    lockoutUntil: null,
+    ...overrides,
+  });
 }
 
 describe('MailDeliveryWorker', () => {
@@ -68,7 +85,7 @@ describe('MailDeliveryWorker', () => {
     expect(notifications.getEmailDeliveryContexts).not.toHaveBeenCalled();
   });
 
-  it('resends a stuck temporary-lock mail and records it as sent', async () => {
+  it('resends a stuck temporary-lock mail with the lock event times', async () => {
     const ctx = context();
     notifications.claimDueEmailDeliveries.mockResolvedValue(['delivery-1']);
     notifications.getEmailDeliveryContexts.mockResolvedValue([ctx]);
@@ -83,7 +100,21 @@ describe('MailDeliveryWorker', () => {
     });
     expect(notifications.recordEmailDeliverySent).toHaveBeenCalledWith(
       'delivery-1',
+      COUNTED,
     );
+  });
+
+  it('strips the reason prefix when resending an admin lock mail', async () => {
+    notifications.claimDueEmailDeliveries.mockResolvedValue(['delivery-1']);
+    notifications.getEmailDeliveryContexts.mockResolvedValue([adminLock()]);
+
+    await worker.runOnce();
+
+    expect(mail.sendAccountLockedEmail).toHaveBeenCalledWith({
+      email: 'user@example.com',
+      fullName: 'User',
+      reason: 'Vi phạm chính sách',
+    });
   });
 
   it('does not mark a delivered mail failed when saving "sent" fails', async () => {
@@ -96,26 +127,6 @@ describe('MailDeliveryWorker', () => {
     expect(mail.sendTemporaryAccountLockEmail).toHaveBeenCalledTimes(1);
     expect(notifications.recordEmailDeliverySent).toHaveBeenCalledTimes(2);
     expect(notifications.recordEmailDeliveryFailed).not.toHaveBeenCalled();
-  });
-
-  it('strips the reason prefix when resending an admin lock mail', async () => {
-    notifications.claimDueEmailDeliveries.mockResolvedValue(['delivery-1']);
-    notifications.getEmailDeliveryContexts.mockResolvedValue([
-      context({
-        eventCode: NotificationsService.ACCOUNT_LOCKED_EVENT_CODE,
-        body: 'Lý do: Vi phạm chính sách',
-        manuallyLockedAt: new Date(),
-        lockoutUntil: null,
-      }),
-    ]);
-
-    await worker.runOnce();
-
-    expect(mail.sendAccountLockedEmail).toHaveBeenCalledWith({
-      email: 'user@example.com',
-      fullName: 'User',
-      reason: 'Vi phạm chính sách',
-    });
   });
 
   it('records a failure and keeps going when one send throws', async () => {
@@ -134,8 +145,12 @@ describe('MailDeliveryWorker', () => {
     expect(notifications.recordEmailDeliveryFailed).toHaveBeenCalledWith(
       'a',
       error,
+      COUNTED,
     );
-    expect(notifications.recordEmailDeliverySent).toHaveBeenCalledWith('b');
+    expect(notifications.recordEmailDeliverySent).toHaveBeenCalledWith(
+      'b',
+      COUNTED,
+    );
   });
 
   it.each([
@@ -144,10 +159,22 @@ describe('MailDeliveryWorker', () => {
       context({ lockoutUntil: new Date(Date.now() - 1000) }),
     ],
     [
-      'an admin lock that was lifted',
+      'a temporary lock lifted by an admin',
+      context({ lockoutUntil: null, body: context().body }),
+    ],
+    [
+      'a temporary lock superseded by a newer lock',
       context({
-        eventCode: NotificationsService.ACCOUNT_LOCKED_EVENT_CODE,
-        manuallyLockedAt: null,
+        body: context().body,
+        lockoutUntil: new Date(Date.now() + 20 * 60 * 1000),
+      }),
+    ],
+    ['a temporary lock with an unreadable body', context({ body: 'garbage' })],
+    ['an admin lock that was lifted', adminLock({ manuallyLockedAt: null })],
+    [
+      'an admin lock superseded by a later lock',
+      adminLock({
+        manuallyLockedAt: new Date('2026-01-01T01:00:00Z'),
       }),
     ],
     ['an unknown event', context({ eventCode: 'user.unknown' })],

@@ -21,6 +21,16 @@ describe('buildNextAttemptSql', () => {
     });
   });
 
+  it('does not add one more attempt when the claim already counted it', () => {
+    const counted = buildNextAttemptSql(true);
+
+    expect(counted).toContain(
+      `WHEN "attempt_count" >= ${MAX_EMAIL_DELIVERY_ATTEMPTS} THEN NULL`,
+    );
+    expect(counted).toContain('CASE "attempt_count" WHEN 1');
+    expect(counted).not.toContain('"attempt_count" + 1');
+  });
+
   it('only contains numeric constants, no interpolated input', () => {
     expect(sql).not.toMatch(/\$\{|undefined|NaN/);
   });

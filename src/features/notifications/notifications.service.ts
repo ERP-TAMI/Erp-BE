@@ -132,12 +132,18 @@ export class NotificationsService {
     return { deliveryId: delivery.id };
   }
 
-  async recordEmailDeliverySent(deliveryId: string): Promise<void> {
+  // attemptCounted: the worker already counted this attempt when it claimed the row.
+  async recordEmailDeliverySent(
+    deliveryId: string,
+    options: { attemptCounted?: boolean } = {},
+  ): Promise<void> {
     await this.deliveries.update(
       { id: deliveryId },
       {
         status: NotificationDeliveryStatus.SENT,
-        attemptCount: () => '"attempt_count" + 1',
+        ...(!options.attemptCounted && {
+          attemptCount: () => '"attempt_count" + 1',
+        }),
         lastError: null,
         nextAttemptAt: null,
         sentAt: new Date(),
@@ -148,14 +154,17 @@ export class NotificationsService {
   async recordEmailDeliveryFailed(
     deliveryId: string,
     error: unknown,
+    options: { attemptCounted?: boolean } = {},
   ): Promise<void> {
     await this.deliveries.update(
       { id: deliveryId },
       {
         status: NotificationDeliveryStatus.FAILED,
-        attemptCount: () => '"attempt_count" + 1',
+        ...(!options.attemptCounted && {
+          attemptCount: () => '"attempt_count" + 1',
+        }),
         lastError: this.sanitizeDeliveryError(error),
-        nextAttemptAt: () => buildNextAttemptSql(),
+        nextAttemptAt: () => buildNextAttemptSql(options.attemptCounted),
         sentAt: null,
       },
     );
@@ -209,6 +218,8 @@ export class NotificationsService {
         await repository.update(
           { id: In(ids) },
           {
+            // Count the attempt now so a row that crashes the process cannot loop forever.
+            attemptCount: () => '"attempt_count" + 1',
             nextAttemptAt: () =>
               `now() + interval '${EMAIL_CLAIM_LEASE_MINUTES} minutes'`,
           },
@@ -216,6 +227,22 @@ export class NotificationsService {
       }
       return ids;
     });
+  }
+
+  // Body written by createTemporaryAccountLockEmailDelivery: the event's own times.
+  static parseTemporaryLockBody(
+    body: string,
+  ): { lockedAt: Date; lockoutUntil: Date } | null {
+    const match = /^Khóa từ (\S+) đến (\S+)$/.exec(body);
+    if (!match) {
+      return null;
+    }
+    const lockedAt = new Date(match[1]);
+    const lockoutUntil = new Date(match[2]);
+    return Number.isNaN(lockedAt.getTime()) ||
+      Number.isNaN(lockoutUntil.getTime())
+      ? null
+      : { lockedAt, lockoutUntil };
   }
 
   async getEmailDeliveryContexts(
