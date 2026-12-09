@@ -26,11 +26,13 @@ import { StorageModule } from './features/storage/storage.module';
 import { AppLoggerModule } from './common/logger/logger.module';
 import { ManagementDashboardModule } from './features/management-dashboard/management-dashboard.module';
 import { UserManagementModule } from './features/user-management/user-management.module';
+import { ScheduleModule } from '@nestjs/schedule';
 import { validateEnvironment } from './config/environment.validation';
 
 const imports = [
   ConfigModule.forRoot({ isGlobal: true, validate: validateEnvironment }),
   AppLoggerModule,
+  ScheduleModule.forRoot(),
   TypeOrmModule.forRootAsync({ useFactory: typeOrmConfig }),
   AuthModule,
   MasterDataModule,
