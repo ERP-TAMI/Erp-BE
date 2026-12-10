@@ -54,7 +54,20 @@ import {
   CHANGE_PASSWORD_RATE_LIMIT_TTL_MS,
   FORGOT_PASSWORD_RATE_LIMIT,
   FORGOT_PASSWORD_RATE_LIMIT_TTL_MS,
+  LOGIN_RATE_LIMIT,
+  LOGIN_RATE_LIMIT_TTL_MS,
+  REFRESH_RATE_LIMIT,
+  REFRESH_RATE_LIMIT_TTL_MS,
+  TOKEN_ENDPOINT_RATE_LIMIT,
+  TOKEN_ENDPOINT_RATE_LIMIT_TTL_MS,
 } from './auth.constants';
+
+const tokenEndpointThrottle = Throttle({
+  default: {
+    limit: TOKEN_ENDPOINT_RATE_LIMIT,
+    ttl: TOKEN_ENDPOINT_RATE_LIMIT_TTL_MS,
+  },
+});
 
 type AuthenticatedRequest = Request & { user: RequestUser };
 
@@ -91,6 +104,8 @@ export class AuthController {
 
   @Post('password-reset/validate')
   @HttpCode(HttpStatus.OK)
+  @UseGuards(ThrottlerGuard)
+  @tokenEndpointThrottle
   @ApiOkResponse({ type: PasswordResetValidationResponseDto })
   validatePasswordReset(
     @Body() dto: ValidatePasswordResetDto,
@@ -100,6 +115,8 @@ export class AuthController {
 
   @Post('password-reset/complete')
   @HttpCode(HttpStatus.NO_CONTENT)
+  @UseGuards(ThrottlerGuard)
+  @tokenEndpointThrottle
   @ApiNoContentResponse({ description: 'Password reset successfully' })
   completePasswordReset(@Body() dto: CompletePasswordResetDto): Promise<void> {
     return this.passwordResetService.complete(dto.token, dto.password);
@@ -107,6 +124,8 @@ export class AuthController {
 
   @Post('password-setup/validate')
   @HttpCode(HttpStatus.OK)
+  @UseGuards(ThrottlerGuard)
+  @tokenEndpointThrottle
   @ApiOkResponse({ type: PasswordSetupValidationResponseDto })
   validatePasswordSetup(
     @Body() dto: ValidatePasswordSetupDto,
@@ -116,6 +135,8 @@ export class AuthController {
 
   @Post('password-setup/complete')
   @HttpCode(HttpStatus.NO_CONTENT)
+  @UseGuards(ThrottlerGuard)
+  @tokenEndpointThrottle
   @ApiNoContentResponse({ description: 'Password configured successfully' })
   completePasswordSetup(@Body() dto: CompletePasswordSetupDto): Promise<void> {
     return this.passwordSetupService.complete(dto.token, dto.password);
@@ -123,6 +144,13 @@ export class AuthController {
 
   @Post('login')
   @HttpCode(HttpStatus.OK)
+  @UseGuards(ThrottlerGuard)
+  @Throttle({
+    default: { limit: LOGIN_RATE_LIMIT, ttl: LOGIN_RATE_LIMIT_TTL_MS },
+  })
+  @ApiTooManyRequestsResponse({
+    description: 'Too many login attempts from this client',
+  })
   @ApiOkResponse({ type: AuthResponseDto })
   @ApiUnauthorizedResponse({ description: 'Invalid email or password' })
   async login(
@@ -140,6 +168,10 @@ export class AuthController {
 
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
+  @UseGuards(ThrottlerGuard)
+  @Throttle({
+    default: { limit: REFRESH_RATE_LIMIT, ttl: REFRESH_RATE_LIMIT_TTL_MS },
+  })
   @ApiOkResponse({ type: AuthResponseDto })
   @ApiUnauthorizedResponse({ description: 'Refresh session is invalid' })
   async refresh(

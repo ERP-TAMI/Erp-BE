@@ -195,7 +195,8 @@ export class ManagementDashboardService {
           SELECT COUNT(*) AS active_employees
           FROM users AS user_account
           CROSS JOIN date_context
-          WHERE user_account.status = 'active'
+          WHERE user_account.deleted_at IS NULL
+            AND user_account.status = 'active'
             AND user_account.must_change_password = false
             AND user_account.manually_locked_at IS NULL
             AND (user_account.lockout_until IS NULL OR user_account.lockout_until <= CURRENT_TIMESTAMP)
@@ -667,7 +668,8 @@ export class ManagementDashboardService {
 
             SELECT (user_account.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date AS event_date
             FROM users AS user_account
-            WHERE user_account.status = 'active'
+            WHERE user_account.deleted_at IS NULL
+            AND user_account.status = 'active'
               AND user_account.must_change_password = false
               AND user_account.manually_locked_at IS NULL
               AND (user_account.lockout_until IS NULL OR user_account.lockout_until <= CURRENT_TIMESTAMP)

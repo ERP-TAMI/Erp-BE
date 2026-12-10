@@ -12,7 +12,7 @@ FROM node:22-alpine AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN apk upgrade --no-cache \
+RUN apk upgrade --no-cache zlib \
     && npm ci --omit=dev --no-audit --no-fund \
     && npm cache clean --force \
     && rm -rf /usr/local/lib/node_modules/npm /opt/yarn* \

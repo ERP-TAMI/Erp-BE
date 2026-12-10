@@ -32,6 +32,7 @@ describe('User management API (e2e)', () => {
     resendPasswordSetup: jest.fn(),
     updateAccountStatus: jest.fn(),
     resetPassword: jest.fn(),
+    deleteUser: jest.fn(),
   };
   let currentPermissions: string[];
   let app: INestApplication;
@@ -214,9 +215,13 @@ describe('User management API (e2e)', () => {
       expect.objectContaining({ roleCode: 'SA' }),
     );
 
+    await request(app.getHttpServer())
+      .patch(`/system/users/${id}/account-status`)
+      .send({ accountStatus: 'inactive', reason: 'Đã nghỉ việc' })
+      .expect(200);
+
     for (const payload of [
       { accountStatus: 'locked' },
-      { accountStatus: 'inactive', reason: 'Đã nghỉ việc' },
       { accountStatus: 'pending_setup', reason: 'Không hợp lệ' },
     ]) {
       await request(app.getHttpServer())
@@ -237,5 +242,27 @@ describe('User management API (e2e)', () => {
       id,
       expect.objectContaining({ roleCode: 'SA' }),
     );
+  });
+
+  it('soft-deletes a user through the authorized endpoint without returning a body', async () => {
+    const id = '22222222-2222-4222-8222-222222222222';
+    userManagementService.deleteUser.mockResolvedValue(undefined);
+
+    await request(app.getHttpServer())
+      .delete(`/system/users/${id}`)
+      .expect(204);
+
+    expect(userManagementService.deleteUser).toHaveBeenCalledWith(
+      id,
+      expect.objectContaining({ roleCode: 'SA' }),
+    );
+  });
+
+  it('rejects a malformed user id on delete', async () => {
+    await request(app.getHttpServer())
+      .delete('/system/users/not-a-uuid')
+      .expect(400);
+
+    expect(userManagementService.deleteUser).not.toHaveBeenCalled();
   });
 });
