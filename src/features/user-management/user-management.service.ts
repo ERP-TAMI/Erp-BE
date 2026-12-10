@@ -45,7 +45,6 @@ import {
   AccountStatusActionDto,
   AccountStatusActionResponseDto,
   PasswordResetResponseDto,
-  SetTemporaryPasswordDto,
 } from './dto/account-action.dto';
 import { AuditService } from '../audit/audit.service';
 import { SmtpMailService } from '../auth/smtp-mail.service';
@@ -409,7 +408,6 @@ export class UserManagementService {
 
   async resetPassword(
     id: string,
-    dto: SetTemporaryPasswordDto,
     actor: { id: string; roleCode: string },
   ): Promise<PasswordResetResponseDto> {
     const result = await this.dataSource.transaction(async (manager) => {
@@ -426,60 +424,47 @@ export class UserManagementService {
         targetId: id,
         targetRole: role.code,
       });
-      if (
-        user.status === RecordStatus.INACTIVE ||
-        this.deriveAccountStatus(user) === UserAccountStatus.LOCKED
-      ) {
-        throw new ConflictException({
-          code: ErrorCode.CONFLICT,
-          message: 'Chỉ có thể đặt mật khẩu tạm cho tài khoản đang hoạt động.',
+      if (user.mustChangePassword) {
+        throw new BadRequestException({
+          code: ErrorCode.BAD_REQUEST,
+          message:
+            'Người dùng đang chờ đặt mật khẩu. Hãy dùng thao tác gửi lại email.',
         });
       }
 
-      const wasPasswordSetupRequired = user.mustChangePassword;
-      user.passwordHash = await hashPassword(dto.temporaryPassword);
+      user.passwordHash = await hashPassword(randomBytes(32).toString('hex'));
       user.mustChangePassword = true;
       user.authVersion += 1;
       await userRepository.save(user);
       await this.revokeSessions(manager, id, 'password_reset');
-      await this.passwordSetup.revokeActive(manager, id);
       await this.audit.recordUserChange(manager, {
         actorId: actor.id,
         actorRole: actor.roleCode,
         targetId: user.id,
         targetLabel: user.email,
         eventType: AuditEventType.UPDATED,
-        reason: 'Quản trị viên đặt mật khẩu tạm cho người dùng.',
+        reason: 'Quản trị viên yêu cầu đặt lại mật khẩu.',
         changes: [
           {
             fieldName: 'passwordSetupRequired',
-            oldValue: wasPasswordSetupRequired,
+            oldValue: false,
             newValue: true,
           },
         ],
       });
-      return { user, role };
+      const invitation = await this.passwordSetup.issue(manager, id, actor.id);
+      return { user, role, invitation };
     });
 
-    let temporaryPasswordEmailStatus: 'sent' | 'failed' = 'failed';
-    try {
-      await this.mail.sendTemporaryPasswordEmail({
-        email: result.user.email,
-        fullName: result.user.fullName,
-        temporaryPassword: dto.temporaryPassword,
-      });
-      temporaryPasswordEmailStatus = 'sent';
-    } catch {
-      temporaryPasswordEmailStatus = 'failed';
-    }
+    this.deliverInBackground(result.invitation);
     return {
       user: this.toUserItem(
         result.user,
         result.role.code,
         result.role.name,
-        null,
+        PasswordSetupEmailStatus.PENDING,
       ),
-      temporaryPasswordEmailStatus,
+      invitationStatus: 'pending',
     };
   }
 
@@ -487,51 +472,44 @@ export class UserManagementService {
     id: string,
     actor: { id: string; roleCode: string },
   ): Promise<void> {
-    try {
-      await this.dataSource.transaction(async (manager) => {
-        const userRepository = manager.getRepository(User);
-        const user = await userRepository.findOne({
-          where: { id },
-          lock: { mode: 'pessimistic_write' },
-        });
-        if (!user) this.throwUserNotFound();
-        if (user.status !== RecordStatus.INACTIVE) {
-          throw new ConflictException({
-            code: ErrorCode.CONFLICT,
-            message: 'Chỉ có thể xóa người dùng đã vô hiệu hóa.',
-          });
-        }
-        const role = await this.currentRole(id, manager);
-        assertCanManageAccountAction({
-          actorId: actor.id,
-          actorRole: actor.roleCode,
-          targetId: id,
-          targetRole: role.code,
-        });
-        await this.audit.recordUserChange(manager, {
-          actorId: actor.id,
-          actorRole: actor.roleCode,
-          targetId: user.id,
-          targetLabel: user.email,
-          eventType: AuditEventType.DELETED,
-          reason: 'Quản trị viên xóa người dùng đã vô hiệu hóa.',
-          changes: [],
-        });
-        await userRepository.delete({ id });
+    await this.dataSource.transaction(async (manager) => {
+      const userRepository = manager.getRepository(User);
+      const user = await userRepository.findOne({
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
       });
-    } catch (error) {
-      if (
-        error instanceof QueryFailedError &&
-        (error.driverError as { code?: string }).code === '23503'
-      ) {
+      if (!user) this.throwUserNotFound();
+      if (user.status !== RecordStatus.INACTIVE) {
         throw new ConflictException({
           code: ErrorCode.CONFLICT,
-          message:
-            'Không thể xóa người dùng vì còn dữ liệu nghiệp vụ đang tham chiếu đến tài khoản này.',
+          message: 'Chỉ có thể xóa người dùng đã vô hiệu hóa.',
         });
       }
-      throw error;
-    }
+      const role = await this.currentRole(id, manager);
+      assertCanManageAccountAction({
+        actorId: actor.id,
+        actorRole: actor.roleCode,
+        targetId: id,
+        targetRole: role.code,
+      });
+      await this.revokeSessions(manager, id, 'user_deleted');
+      await this.passwordSetup.revokeActive(manager, id);
+      await this.audit.recordUserChange(manager, {
+        actorId: actor.id,
+        actorRole: actor.roleCode,
+        targetId: user.id,
+        targetLabel: user.email,
+        eventType: AuditEventType.DELETED,
+        reason: 'Quản trị viên xóa người dùng đã vô hiệu hóa.',
+        changes: [],
+      });
+      // Giữ nguyên dòng để lịch sử, người tạo/sửa của các bản ghi vẫn trỏ đúng.
+      await userRepository.update(
+        { id },
+        { deletedBy: actor.id, authVersion: user.authVersion + 1 },
+      );
+      await userRepository.softDelete({ id });
+    });
   }
 
   async findAll(query: QueryUsersDto): Promise<UserListResponseDto> {

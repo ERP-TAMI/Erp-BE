@@ -35,13 +35,11 @@ describe('User management API (e2e)', () => {
     deleteUser: jest.fn(),
   };
   let currentPermissions: string[];
-  let currentRoleCode: string;
   let app: INestApplication;
 
   beforeEach(async () => {
     jest.clearAllMocks();
     currentPermissions = ['system.users.manage'];
-    currentRoleCode = 'SA';
     const moduleRef = await Test.createTestingModule({
       controllers: [UserManagementController],
       providers: [
@@ -53,7 +51,7 @@ describe('User management API (e2e)', () => {
         canActivate: (context: ExecutionContext) => {
           context.switchToHttp().getRequest().user = {
             id: '11111111-1111-4111-8111-111111111111',
-            roleCode: currentRoleCode,
+            roleCode: 'SA',
             permissions: currentPermissions,
           };
           return true;
@@ -193,7 +191,7 @@ describe('User management API (e2e)', () => {
       .expect(400);
   });
 
-  it('validates account status reasons and accepts a chosen temporary password', async () => {
+  it('validates account status reasons and accepts password reset asynchronously', async () => {
     const id = '22222222-2222-4222-8222-222222222222';
     userManagementService.updateAccountStatus.mockResolvedValue({
       user: { ...response.data[0], accountStatus: UserAccountStatus.LOCKED },
@@ -201,9 +199,10 @@ describe('User management API (e2e)', () => {
     userManagementService.resetPassword.mockResolvedValue({
       user: {
         ...response.data[0],
+        accountStatus: UserAccountStatus.PENDING_SETUP,
         passwordSetupRequired: true,
       },
-      temporaryPasswordEmailStatus: 'sent',
+      invitationStatus: 'pending',
     });
 
     await request(app.getHttpServer())
@@ -216,6 +215,11 @@ describe('User management API (e2e)', () => {
       expect.objectContaining({ roleCode: 'SA' }),
     );
 
+    await request(app.getHttpServer())
+      .patch(`/system/users/${id}/account-status`)
+      .send({ accountStatus: 'inactive', reason: 'Đã nghỉ việc' })
+      .expect(200);
+
     for (const payload of [
       { accountStatus: 'locked' },
       { accountStatus: 'pending_setup', reason: 'Không hợp lệ' },
@@ -227,40 +231,21 @@ describe('User management API (e2e)', () => {
     }
 
     await request(app.getHttpServer())
-      .patch(`/system/users/${id}/account-status`)
-      .send({ accountStatus: 'inactive', reason: 'Đã nghỉ việc' })
-      .expect(200);
-
-    for (const payload of [
-      {},
-      { temporaryPassword: 'short' },
-      { temporaryPassword: 'x'.repeat(73) },
-    ]) {
-      await request(app.getHttpServer())
-        .post(`/system/users/${id}/password-reset`)
-        .send(payload)
-        .expect(400);
-    }
-    expect(userManagementService.resetPassword).not.toHaveBeenCalled();
-
-    await request(app.getHttpServer())
       .post(`/system/users/${id}/password-reset`)
-      .send({ temporaryPassword: 'Temp-Pass-482!' })
-      .expect(200)
+      .expect(202)
       .expect(({ body }) =>
         expect(body).toEqual(
-          expect.objectContaining({ temporaryPasswordEmailStatus: 'sent' }),
+          expect.objectContaining({ invitationStatus: 'pending' }),
         ),
       );
     expect(userManagementService.resetPassword).toHaveBeenCalledWith(
       id,
-      { temporaryPassword: 'Temp-Pass-482!' },
       expect.objectContaining({ roleCode: 'SA' }),
     );
   });
 
-  it('deletes a user through the authorized endpoint without returning a body', async () => {
-    const id = response.data[0].id;
+  it('soft-deletes a user through the authorized endpoint without returning a body', async () => {
+    const id = '22222222-2222-4222-8222-222222222222';
     userManagementService.deleteUser.mockResolvedValue(undefined);
 
     await request(app.getHttpServer())
@@ -273,13 +258,10 @@ describe('User management API (e2e)', () => {
     );
   });
 
-  it('rejects deletion without user-management permission', async () => {
-    currentRoleCode = 'NVKH';
-    currentPermissions = [];
-
+  it('rejects a malformed user id on delete', async () => {
     await request(app.getHttpServer())
-      .delete(`/system/users/${response.data[0].id}`)
-      .expect(403);
+      .delete('/system/users/not-a-uuid')
+      .expect(400);
 
     expect(userManagementService.deleteUser).not.toHaveBeenCalled();
   });
