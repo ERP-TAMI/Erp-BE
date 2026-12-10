@@ -299,11 +299,16 @@ export class UserManagementService {
 
       const previousStatus = this.deriveAccountStatus(user);
       if (previousStatus === UserAccountStatus.INACTIVE) {
-        throw new ConflictException({
-          code: ErrorCode.CONFLICT,
-          message:
-            'Tài khoản vô hiệu hóa cũ chỉ được giữ để tra cứu và không thể thay đổi trạng thái.',
-        });
+        if (dto.accountStatus !== UserAccountStatus.INACTIVE) {
+          throw new ConflictException({
+            code: ErrorCode.CONFLICT,
+            message: 'Không thể kích hoạt lại tài khoản đã vô hiệu hóa.',
+          });
+        }
+        return {
+          response: { user: this.toUserItem(user, role.code, role.name) },
+          accountRestrictionNotification: null,
+        };
       }
       const changesState =
         dto.accountStatus !== previousStatus ||
@@ -341,7 +346,10 @@ export class UserManagementService {
           this.accountSessionRevokeReason(dto.accountStatus),
         );
       }
-      if (dto.accountStatus === UserAccountStatus.LOCKED) {
+      if (
+        dto.accountStatus === UserAccountStatus.LOCKED ||
+        dto.accountStatus === UserAccountStatus.INACTIVE
+      ) {
         await this.passwordSetup.revokeActive(manager, id);
       }
       await this.audit.recordUserChange(manager, {
@@ -350,7 +358,7 @@ export class UserManagementService {
         targetId: user.id,
         targetLabel: user.email,
         eventType: AuditEventType.STATUS_CHANGED,
-        reason: this.accountStatusAuditReason(reason),
+        reason: this.accountStatusAuditReason(reason, dto.accountStatus),
         changes: [
           {
             fieldName: 'accountStatus',
@@ -458,6 +466,50 @@ export class UserManagementService {
       ),
       invitationStatus: 'pending',
     };
+  }
+
+  async deleteUser(
+    id: string,
+    actor: { id: string; roleCode: string },
+  ): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const userRepository = manager.getRepository(User);
+      const user = await userRepository.findOne({
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!user) this.throwUserNotFound();
+      if (user.status !== RecordStatus.INACTIVE) {
+        throw new ConflictException({
+          code: ErrorCode.CONFLICT,
+          message: 'Chỉ có thể xóa người dùng đã vô hiệu hóa.',
+        });
+      }
+      const role = await this.currentRole(id, manager);
+      assertCanManageAccountAction({
+        actorId: actor.id,
+        actorRole: actor.roleCode,
+        targetId: id,
+        targetRole: role.code,
+      });
+      await this.revokeSessions(manager, id, 'user_deleted');
+      await this.passwordSetup.revokeActive(manager, id);
+      await this.audit.recordUserChange(manager, {
+        actorId: actor.id,
+        actorRole: actor.roleCode,
+        targetId: user.id,
+        targetLabel: user.email,
+        eventType: AuditEventType.DELETED,
+        reason: 'Quản trị viên xóa người dùng đã vô hiệu hóa.',
+        changes: [],
+      });
+      // Giữ nguyên dòng để lịch sử, người tạo/sửa của các bản ghi vẫn trỏ đúng.
+      await userRepository.update(
+        { id },
+        { deletedBy: actor.id, authVersion: user.authVersion + 1 },
+      );
+      await userRepository.softDelete({ id });
+    });
   }
 
   async findAll(query: QueryUsersDto): Promise<UserListResponseDto> {
@@ -645,15 +697,28 @@ export class UserManagementService {
     nextStatus: EditableUserAccountStatus,
   ): string {
     if (nextStatus === UserAccountStatus.LOCKED) return 'account_locked';
+    if (nextStatus === UserAccountStatus.INACTIVE) return 'account_deactivated';
     return 'account_unlocked';
   }
 
-  private accountStatusAuditReason(reason?: string): string {
+  private accountStatusAuditReason(
+    reason: string | undefined,
+    status: EditableUserAccountStatus,
+  ): string {
     if (reason) return reason;
+    if (status === UserAccountStatus.INACTIVE)
+      return 'Quản trị viên vô hiệu hóa người dùng.';
     return 'Quản trị viên mở khóa tài khoản.';
   }
 
   private accountState(status: EditableUserAccountStatus, actorId: string) {
+    if (status === UserAccountStatus.INACTIVE) {
+      return {
+        status: RecordStatus.INACTIVE,
+        manuallyLockedAt: null,
+        manuallyLockedBy: null,
+      };
+    }
     if (status === UserAccountStatus.LOCKED) {
       return {
         status: RecordStatus.ACTIVE,

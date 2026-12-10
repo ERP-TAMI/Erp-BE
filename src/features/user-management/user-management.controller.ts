@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
@@ -15,6 +16,7 @@ import {
   ApiAcceptedResponse,
   ApiBearerAuth,
   ApiCreatedResponse,
+  ApiNoContentResponse,
   ApiOkResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -97,5 +99,15 @@ export class UserManagementController {
     @Req() req: Request & { user: RequestUser },
   ): Promise<PasswordResetResponseDto> {
     return this.userManagementService.resetPassword(id, req.user);
+  }
+
+  @Delete(':id')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiNoContentResponse({ description: 'Inactive user soft-deleted' })
+  deleteUser(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: Request & { user: RequestUser },
+  ): Promise<void> {
+    return this.userManagementService.deleteUser(id, req.user);
   }
 }

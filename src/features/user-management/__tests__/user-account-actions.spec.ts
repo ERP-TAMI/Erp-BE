@@ -7,6 +7,7 @@ import { PasswordSetupService } from '../../auth/password-setup.service';
 import { AuditService } from '../../audit/audit.service';
 import { SmtpMailService } from '../../auth/smtp-mail.service';
 import {
+  AuditEventType,
   NotificationDeliveryStatus,
   RecordStatus,
 } from '../../../common/enums/database.enums';
@@ -61,6 +62,8 @@ describe('UserManagementService account actions', () => {
     userRepository = {
       findOne: jest.fn().mockResolvedValue(target),
       save: jest.fn(async (value) => value),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      softDelete: jest.fn().mockResolvedValue({ affected: 1 }),
     } as unknown as jest.Mocked<Repository<User>>;
     sessionRepository = {
       update: jest.fn().mockResolvedValue({ affected: 1 }),
@@ -320,5 +323,85 @@ describe('UserManagementService account actions', () => {
     );
     expect(result.invitationStatus).toBe('pending');
     expect(result.user.accountStatus).toBe(UserAccountStatus.PENDING_SETUP);
+  });
+
+  it('deactivates an account, revokes sessions and outstanding setup links', async () => {
+    target.lockoutUntil = null;
+
+    const result = await service.updateAccountStatus(
+      target.id,
+      { accountStatus: UserAccountStatus.INACTIVE },
+      { id: 'it-actor', roleCode: UserRoleCode.IT },
+    );
+
+    expect(target.status).toBe(RecordStatus.INACTIVE);
+    expect(passwordSetup.revokeActive).toHaveBeenCalledWith(manager, target.id);
+    expect(result.user.accountStatus).toBe(UserAccountStatus.INACTIVE);
+  });
+
+  it('soft-deletes only an inactive user, revoking access and auditing it', async () => {
+    target.status = RecordStatus.INACTIVE;
+
+    await service.deleteUser(target.id, {
+      id: 'it-actor',
+      roleCode: UserRoleCode.IT,
+    });
+
+    expect(sessionRepository.update).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: target.id }),
+      expect.objectContaining({ revokeReason: 'user_deleted' }),
+    );
+    expect(passwordSetup.revokeActive).toHaveBeenCalledWith(manager, target.id);
+    expect(audit.recordUserChange).toHaveBeenCalledWith(
+      manager,
+      expect.objectContaining({
+        actorId: 'it-actor',
+        targetId: target.id,
+        eventType: AuditEventType.DELETED,
+      }),
+    );
+    expect(userRepository.update).toHaveBeenCalledWith(
+      { id: target.id },
+      expect.objectContaining({ deletedBy: 'it-actor' }),
+    );
+    expect(userRepository.softDelete).toHaveBeenCalledWith({ id: target.id });
+  });
+
+  it('rejects deletion of an active user', async () => {
+    target.lockoutUntil = null;
+
+    await expect(
+      service.deleteUser(target.id, {
+        id: 'sa-actor',
+        roleCode: UserRoleCode.SA,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    expect(userRepository.softDelete).not.toHaveBeenCalled();
+    expect(audit.recordUserChange).not.toHaveBeenCalled();
+  });
+
+  it('refuses deleting your own account', async () => {
+    target.status = RecordStatus.INACTIVE;
+
+    await expect(
+      service.deleteUser(target.id, {
+        id: target.id,
+        roleCode: UserRoleCode.SA,
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    expect(userRepository.softDelete).not.toHaveBeenCalled();
+  });
+
+  it('reports a missing or already deleted user as not found', async () => {
+    userRepository.findOne.mockResolvedValue(null);
+
+    await expect(
+      service.deleteUser(target.id, {
+        id: 'sa-actor',
+        roleCode: UserRoleCode.SA,
+      }),
+    ).rejects.toMatchObject({ status: 404 });
   });
 });

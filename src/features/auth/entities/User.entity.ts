@@ -1,4 +1,9 @@
-import { Entity, Column, PrimaryGeneratedColumn } from 'typeorm';
+import {
+  Entity,
+  Column,
+  DeleteDateColumn,
+  PrimaryGeneratedColumn,
+} from 'typeorm';
 import { RecordStatus } from '../../../common/enums/database.enums';
 import { PurchaseOrderMode } from '../../../common/enums/purchase-order-mode.enum';
 
@@ -62,4 +67,11 @@ export class User {
 
   @Column({ type: 'timestamptz', name: 'updated_at' })
   updatedAt: Date;
+
+  // Xóa mềm: repository/QueryBuilder của TypeORM tự bỏ qua dòng đã xóa.
+  @DeleteDateColumn({ type: 'timestamptz', name: 'deleted_at' })
+  deletedAt: Date | null;
+
+  @Column({ type: 'uuid', nullable: true, name: 'deleted_by' })
+  deletedBy: string | null;
 }

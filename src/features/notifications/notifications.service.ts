@@ -263,7 +263,7 @@ export class NotificationsService {
          FROM notification_deliveries d
          JOIN notifications n ON n.id = d.notification_id
          JOIN notification_catalog c ON c.id = n.notification_catalog_id
-         JOIN users u ON u.id = n.recipient_user_id
+         JOIN users u ON u.id = n.recipient_user_id AND u.deleted_at IS NULL
         WHERE d.id = ANY($1::uuid[])`,
       [ids],
     );
