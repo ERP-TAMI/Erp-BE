@@ -14,6 +14,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { AuditModule } from '../audit/audit.module';
 import { ProfileService } from './profile.service';
+import { MailDeliveryWorker } from './mail-delivery.worker';
 import {
   FORGOT_PASSWORD_RATE_LIMIT,
   FORGOT_PASSWORD_RATE_LIMIT_TTL_MS,
@@ -49,6 +50,7 @@ import {
     PasswordResetService,
     SmtpMailService,
     ProfileService,
+    MailDeliveryWorker,
   ],
   exports: [
     AuthService,

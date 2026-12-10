@@ -15,7 +15,11 @@ const STATUS_TO_ERROR_CODE: Record<number, string> = {
   403: 'FORBIDDEN',
   404: 'RESOURCE_NOT_FOUND',
   409: 'CONFLICT',
+  429: 'TOO_MANY_REQUESTS',
 };
+
+const TOO_MANY_REQUESTS_MESSAGE =
+  'Bạn thao tác quá nhanh. Vui lòng thử lại sau ít phút.';
 
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
@@ -65,6 +69,10 @@ export class HttpExceptionFilter implements ExceptionFilter {
       timestamp: new Date().toISOString(),
       path: request.url,
       ...errorBody,
+      // ThrottlerException's own message is an English class name, not user-facing.
+      ...(status === HttpStatus.TOO_MANY_REQUESTS && {
+        message: TOO_MANY_REQUESTS_MESSAGE,
+      }),
     });
   }
 }
