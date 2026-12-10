@@ -536,7 +536,7 @@ export class UserManagementService {
             AND setup_token.used_at IS NULL
             AND setup_token.revoked_at IS NULL
           LIMIT 1) AS "passwordSetupEmailAttemptedAt"`,
-        `(SELECT account_delivery.status
+        `(SELECT CASE WHEN account_delivery.status = 'skipped' THEN NULL ELSE account_delivery.status END
           FROM notifications account_notification
           JOIN notification_catalog account_catalog
             ON account_catalog.id = account_notification.notification_catalog_id
