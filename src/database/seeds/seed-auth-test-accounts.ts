@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { assertScriptAllowed } from '../../config/app-environment';
 import { DataSource, EntityManager } from 'typeorm';
 import { AppDataSource } from '../data-source';
 import { hashPassword } from '../../common/security/password.util';
@@ -100,6 +101,7 @@ export async function seedAuthTestAccounts(
 }
 
 async function main(): Promise<void> {
+  assertScriptAllowed('seed:auth');
   const password = process.env.SEED_TEST_ACCOUNT_PASSWORD;
   if (!password) {
     throw new Error(
