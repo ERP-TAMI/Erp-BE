@@ -24,6 +24,18 @@ export interface StorageService {
   deleteObject(objectKey: string): Promise<void>;
 
   /**
+   * Uploads a server-generated object (e.g. an audit archive). Client uploads
+   * must keep using presigned PUT — never route user files through the server.
+   * Overwrites an existing key; the bucket is versioned so nothing is lost.
+   */
+  putObject(
+    objectKey: string,
+    body: Buffer,
+    contentType: string,
+    metadata?: Record<string, string>,
+  ): Promise<void>;
+
+  /**
    * Sao chép object sang một key mới trong cùng bucket, không tải file về
    * client. Dùng khi cần bản lưu trữ độc lập thật sự (không chỉ metadata) —
    * ví dụ import tài liệu từ Style vào Product: `document_versions.storage_key`

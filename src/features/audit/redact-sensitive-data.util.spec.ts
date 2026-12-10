@@ -1,4 +1,7 @@
-import { redactSensitiveData } from './redact-sensitive-data.util';
+import {
+  redactSensitiveData,
+  sanitizeActorIdentifier,
+} from './redact-sensitive-data.util';
 
 describe('redactSensitiveData', () => {
   it('redacts known sensitive keys regardless of casing', () => {
@@ -44,5 +47,51 @@ describe('redactSensitiveData', () => {
     expect(redactSensitiveData(undefined)).toBeUndefined();
     expect(redactSensitiveData('plain')).toBe('plain');
     expect(redactSensitiveData(42)).toBe(42);
+  });
+});
+
+describe('redactSensitiveData keyword matching', () => {
+  it.each([
+    'resetToken',
+    'setupToken',
+    'clientSecret',
+    'apiKey',
+    'api_key',
+    'X-Amz-Signature',
+    'cookie',
+    'passwd',
+    'otp',
+    'privateKey',
+    'Authorization',
+  ])('redacts %s', (key) => {
+    expect(redactSensitiveData({ [key]: 'value' })).toEqual({
+      [key]: '[REDACTED]',
+    });
+  });
+
+  it.each(['email', 'styleName', 'passThrough', 'footprint', 'description'])(
+    'keeps %s',
+    (key) => {
+      expect(redactSensitiveData({ [key]: 'value' })).toEqual({
+        [key]: 'value',
+      });
+    },
+  );
+});
+
+describe('sanitizeActorIdentifier', () => {
+  it('keeps an email-looking value', () => {
+    expect(sanitizeActorIdentifier('sa@tami.test')).toBe('sa@tami.test');
+  });
+
+  it('hides a password typed into the email field', () => {
+    expect(sanitizeActorIdentifier('MyP@ssw0rd!')).toBe('[REDACTED]');
+    expect(sanitizeActorIdentifier('has space@x.com')).toBe('[REDACTED]');
+  });
+
+  it('returns null for missing or non-string values', () => {
+    expect(sanitizeActorIdentifier(undefined)).toBeNull();
+    expect(sanitizeActorIdentifier('')).toBeNull();
+    expect(sanitizeActorIdentifier({ a: 1 })).toBeNull();
   });
 });
