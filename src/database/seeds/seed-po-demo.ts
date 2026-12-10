@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { assertScriptAllowed } from '../../config/app-environment';
 import { DataSource, EntityManager } from 'typeorm';
 import { AppDataSource } from '../data-source';
 
@@ -202,6 +203,7 @@ export async function seedPoDemoCatalog(dataSource: DataSource): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  assertScriptAllowed('seed:po-demo');
   await AppDataSource.initialize();
   try {
     await seedPoDemoCatalog(AppDataSource);

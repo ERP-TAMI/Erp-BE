@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { assertScriptAllowed } from '../../config/app-environment';
 import { DataSource, EntityManager } from 'typeorm';
 import { AppDataSource } from '../data-source';
 import { STAGE_GROUP_SEEDS } from './seed-stage-groups';
@@ -298,6 +299,7 @@ export async function seedSampleMasterData(
 }
 
 async function main(): Promise<void> {
+  assertScriptAllowed('seed:master-data');
   const reset = process.argv.includes('--reset');
   if (reset) assertResetEnvironment(process.env.NODE_ENV);
 

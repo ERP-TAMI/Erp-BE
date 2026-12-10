@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { assertScriptAllowed } from '../../config/app-environment';
 import { DataSource, EntityManager } from 'typeorm';
 import { AppDataSource } from '../data-source';
 
@@ -290,6 +291,7 @@ export async function seedFitBomDemoCatalog(
 }
 
 async function main(): Promise<void> {
+  assertScriptAllowed('seed:fit-bom-demo');
   await AppDataSource.initialize();
   try {
     await seedFitBomDemoCatalog(AppDataSource);
