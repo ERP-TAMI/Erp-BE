@@ -320,6 +320,9 @@ Schema được chuẩn hoá theo aggregate Style, PurchaseOrder, PurchaseOrderP
 | `sha256` | `char(64)` | Nullable theo nghiệp vụ | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 | `status` | `upload_status` | not null, default: `'pending'` | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 | `change_reason` | `text` | Nullable theo nghiệp vụ | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
+| `evidence_storage_key` | `varchar(1000)` | Nullable | Object key của ảnh chứng minh yêu cầu đổi phiên bản. |
+| `evidence_file_name` | `varchar(500)` | Nullable | Tên gốc của ảnh bằng chứng. |
+| `evidence_mime_type` | `varchar(255)` | Nullable | Kiểu MIME của ảnh bằng chứng. |
 | `uploaded_by` | `uuid` | Nullable theo nghiệp vụ | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 | `uploaded_at` | `timestamptz` | not null, default: `now()` | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 
@@ -492,6 +495,7 @@ Schema được chuẩn hoá theo aggregate Style, PurchaseOrder, PurchaseOrderP
 | `customer_id` | `uuid` | not null | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 | `customer_name_snapshot` | `varchar(255)` | not null | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 | `received_date` | `date` | not null | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
+| `deadline` | `date` | Nullable theo nghiệp vụ | Thời hạn hoàn thành đơn hàng. |
 | `note` | `text` | Nullable theo nghiệp vụ | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 | `status` | `po_status` | not null, default: `'draft'` | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 | `cancellation_reason` | `text` | Nullable theo nghiệp vụ | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
@@ -603,7 +607,6 @@ Schema được chuẩn hoá theo aggregate Style, PurchaseOrder, PurchaseOrderP
 | `id` | `uuid` | pk, default: `gen_random_uuid()` | Khoá định danh. |
 | `product_id` | `uuid` | not null | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 | `color_name` | `varchar(100)` | not null | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
-| `color_code` | `varchar(50)` | Nullable theo nghiệp vụ | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 | `order_index` | `integer` | not null, default: `0` | Thuộc tính nghiệp vụ/kiểm soát của bảng. |
 
 ### `purchase_order_product_color_sizes`
@@ -1255,7 +1258,7 @@ Schema được chuẩn hoá theo aggregate Style, PurchaseOrder, PurchaseOrderP
 | `record_status` | `active`, `inactive` | users, customers, material_groups, units, materials, stages, material_sizes, stage_groups, workshops, size_charts |
 | `po_status` | `draft`, `pending_rd`, `in_progress`, `closed`, `cancelled` | purchase_orders, purchase_order_status_history |
 | `product_status` | `draft`, `in_review`, `sampling`, `closed`, `cancelled` | purchase_order_products, purchase_order_product_status_history |
-| `style_status` | `draft`, `approved`, `active` | styles |
+| `style_status` | `draft`, `active` | styles |
 | `sample_status` | `working`, `needs_revision`, `approved` | style_sample_rounds, purchase_order_product_sample_rounds |
 | `production_doc_status` | `draft`, `in_progress`, `completed` | production_documents |
 | `upload_status` | `pending`, `ready`, `failed`, `quarantined` | document_versions |

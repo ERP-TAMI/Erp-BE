@@ -1,6 +1,7 @@
 -- ERP May Mac - full target schema Module 1-7 - PostgreSQL 15
 -- Target terminology: Closed/Chốt. Legacy Final/PO_Final is migration-only.
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 CREATE TYPE record_status AS ENUM ('active','inactive');
 CREATE TYPE po_status AS ENUM ('draft','pending_rd','in_progress','closed','cancelled');
@@ -50,6 +51,7 @@ CREATE TABLE document_versions (
  version_no integer NOT NULL CHECK(version_no>0), original_file_name varchar(500) NOT NULL,
  storage_key varchar(1000) NOT NULL UNIQUE, mime_type varchar(255) NOT NULL, byte_size bigint NOT NULL CHECK(byte_size>=0),
  sha256 char(64), status upload_status NOT NULL DEFAULT 'pending', change_reason text,
+ evidence_storage_key varchar(1000), evidence_file_name varchar(500), evidence_mime_type varchar(255),
  uploaded_by uuid REFERENCES users(id) ON DELETE SET NULL, uploaded_at timestamptz NOT NULL DEFAULT now(),
  CONSTRAINT uq_document_version UNIQUE(document_id,version_no), CONSTRAINT ck_sha256 CHECK(sha256 IS NULL OR sha256 ~ '^[0-9a-fA-F]{64}$')
 );
@@ -84,7 +86,7 @@ CREATE TABLE draft_bom_lines (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), ver
 CREATE TABLE purchase_orders (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), po_code varchar(50) NOT NULL UNIQUE, customer_po_code varchar(100),
  customer_id uuid NOT NULL REFERENCES customers(id) ON DELETE RESTRICT, customer_name_snapshot varchar(255) NOT NULL,
- received_date date NOT NULL, note text, status po_status NOT NULL DEFAULT 'draft', cancellation_reason text,
+ received_date date NOT NULL, deadline date, note text, status po_status NOT NULL DEFAULT 'draft', cancellation_reason text,
  closed_at timestamptz, closed_by uuid REFERENCES users(id) ON DELETE SET NULL, row_version bigint NOT NULL DEFAULT 1,
  created_by uuid REFERENCES users(id) ON DELETE SET NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_by uuid REFERENCES users(id) ON DELETE SET NULL, updated_at timestamptz NOT NULL DEFAULT now(), archived_at timestamptz,
  CONSTRAINT ck_po_terminal_data CHECK((status='closed' AND closed_at IS NOT NULL) OR status<>'closed'),
@@ -105,8 +107,8 @@ CREATE TABLE purchase_order_products (
  CONSTRAINT ck_product_cancel_reason CHECK(status<>'cancelled' OR nullif(btrim(cancellation_reason),'') IS NOT NULL)
 );
 CREATE TABLE purchase_order_product_status_history (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), product_id uuid NOT NULL REFERENCES purchase_order_products(id) ON DELETE RESTRICT, old_status product_status, new_status product_status NOT NULL, action varchar(50) NOT NULL, reason text, changed_by uuid REFERENCES users(id) ON DELETE SET NULL, changed_at timestamptz NOT NULL DEFAULT now());
-CREATE TABLE purchase_order_product_documents (product_id uuid NOT NULL REFERENCES purchase_order_products(id) ON DELETE CASCADE, document_id uuid NOT NULL REFERENCES documents(id) ON DELETE RESTRICT, source_po_document boolean NOT NULL DEFAULT false, purpose document_purpose NOT NULL DEFAULT 'other', linked_by uuid REFERENCES users(id) ON DELETE SET NULL, linked_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(product_id,document_id));
-CREATE TABLE purchase_order_product_colors (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), product_id uuid NOT NULL REFERENCES purchase_order_products(id) ON DELETE CASCADE, color_name varchar(100) NOT NULL, color_code varchar(50), order_index integer NOT NULL DEFAULT 0 CHECK(order_index>=0), CONSTRAINT uq_product_color UNIQUE(product_id,color_name));
+CREATE TABLE purchase_order_product_documents (product_id uuid NOT NULL REFERENCES purchase_order_products(id) ON DELETE CASCADE, document_id uuid NOT NULL REFERENCES documents(id) ON DELETE RESTRICT, source_style_document_id uuid REFERENCES documents(id) ON DELETE SET NULL, source_po_document boolean NOT NULL DEFAULT false, purpose document_purpose NOT NULL DEFAULT 'other', linked_by uuid REFERENCES users(id) ON DELETE SET NULL, linked_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(product_id,document_id));
+CREATE TABLE purchase_order_product_colors (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), product_id uuid NOT NULL REFERENCES purchase_order_products(id) ON DELETE CASCADE, color_name varchar(100) NOT NULL, order_index integer NOT NULL DEFAULT 0 CHECK(order_index>=0), CONSTRAINT uq_product_color UNIQUE(product_id,color_name));
 CREATE TABLE purchase_order_product_color_sizes (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), product_color_id uuid NOT NULL REFERENCES purchase_order_product_colors(id) ON DELETE CASCADE, size_label varchar(30) NOT NULL, quantity integer NOT NULL CHECK(quantity>=0), order_index integer NOT NULL DEFAULT 0 CHECK(order_index>=0), CONSTRAINT uq_product_color_size UNIQUE(product_color_id,size_label));
 CREATE TABLE purchase_order_product_operation_steps (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), product_id uuid NOT NULL REFERENCES purchase_order_products(id) ON DELETE CASCADE, source_style_step_id uuid REFERENCES style_operation_steps(id) ON DELETE SET NULL, parent_step_id uuid REFERENCES purchase_order_product_operation_steps(id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED, stage_id uuid REFERENCES stages(id) ON DELETE RESTRICT, step_name varchar(255) NOT NULL, description text, time_per_piece numeric(12,3) NOT NULL DEFAULT 0 CHECK(time_per_piece>=0), ssv numeric(12,3) NOT NULL DEFAULT 0 CHECK(ssv>=0), target_total integer NOT NULL DEFAULT 0 CHECK(target_total>=0), note text, order_index integer NOT NULL CHECK(order_index>=0), is_group boolean NOT NULL DEFAULT false, CONSTRAINT uq_product_step_order UNIQUE(product_id,order_index));
 
@@ -120,7 +122,7 @@ ALTER TABLE product_color_cards ADD CONSTRAINT fk_color_card_current FOREIGN KEY
 CREATE TABLE production_documents (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), style_id uuid REFERENCES styles(id) ON DELETE CASCADE, product_id uuid REFERENCES purchase_order_products(id) ON DELETE CASCADE, name varchar(255) NOT NULL, description text, status production_doc_status NOT NULL DEFAULT 'draft', source_document_id uuid REFERENCES production_documents(id) ON DELETE SET NULL, row_version bigint NOT NULL DEFAULT 1, created_by uuid REFERENCES users(id) ON DELETE SET NULL, created_at timestamptz NOT NULL DEFAULT now(), updated_by uuid REFERENCES users(id) ON DELETE SET NULL, updated_at timestamptz NOT NULL DEFAULT now(), CONSTRAINT ck_prod_doc_owner CHECK(num_nonnulls(style_id,product_id)=1));
 CREATE UNIQUE INDEX uq_style_prod_doc ON production_documents(style_id) WHERE style_id IS NOT NULL;
 CREATE UNIQUE INDEX uq_product_prod_doc ON production_documents(product_id) WHERE product_id IS NOT NULL;
-CREATE TABLE production_document_sections (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), production_document_id uuid NOT NULL REFERENCES production_documents(id) ON DELETE CASCADE, section_code varchar(40) NOT NULL, title varchar(255) NOT NULL, content text, order_index integer NOT NULL CHECK(order_index>=0), is_fixed boolean NOT NULL DEFAULT false, CONSTRAINT uq_prod_doc_section_order UNIQUE(production_document_id,order_index), CONSTRAINT uq_prod_doc_fixed_code UNIQUE(production_document_id,section_code));
+CREATE TABLE production_document_sections (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), production_document_id uuid NOT NULL REFERENCES production_documents(id) ON DELETE CASCADE, section_code varchar(40) NOT NULL, title varchar(255) NOT NULL, content text, image_groups jsonb, order_index integer NOT NULL CHECK(order_index>=0), is_fixed boolean NOT NULL DEFAULT false, CONSTRAINT uq_prod_doc_section_order UNIQUE(production_document_id,order_index), CONSTRAINT uq_prod_doc_fixed_code UNIQUE(production_document_id,section_code));
 CREATE TABLE production_document_size_rows (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), production_document_id uuid NOT NULL REFERENCES production_documents(id) ON DELETE CASCADE, size_label varchar(30) NOT NULL, measurement_name varchar(255) NOT NULL, measurement_value varchar(100), tolerance varchar(100), order_index integer NOT NULL DEFAULT 0 CHECK(order_index>=0));
 CREATE TABLE production_document_images (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), section_id uuid NOT NULL REFERENCES production_document_sections(id) ON DELETE CASCADE, group_heading varchar(255), heading_color varchar(30), document_version_id uuid NOT NULL REFERENCES document_versions(id) ON DELETE RESTRICT, group_order integer NOT NULL DEFAULT 0 CHECK(group_order>=0), image_order integer NOT NULL DEFAULT 0 CHECK(image_order>=0));
 CREATE TABLE production_document_revisions (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), production_document_id uuid NOT NULL REFERENCES production_documents(id) ON DELETE RESTRICT, revision_no integer NOT NULL CHECK(revision_no>0), action varchar(30) NOT NULL, source_document_id uuid REFERENCES production_documents(id) ON DELETE SET NULL, reason text, created_by uuid REFERENCES users(id) ON DELETE SET NULL, created_at timestamptz NOT NULL DEFAULT now(), CONSTRAINT uq_prod_doc_revision UNIQUE(production_document_id,revision_no));
@@ -259,6 +261,10 @@ CREATE INDEX ix_po_list ON purchase_orders(status,created_at DESC,id DESC) WHERE
 CREATE INDEX ix_po_customer_date ON purchase_orders(customer_id,received_date DESC,id DESC) WHERE archived_at IS NULL;
 CREATE INDEX ix_product_po_status ON purchase_order_products(purchase_order_id,status,created_at DESC,id DESC);
 CREATE INDEX ix_doc_version_latest ON document_versions(document_id,version_no DESC);
+CREATE UNIQUE INDEX uq_folder_documents_document_id ON folder_documents(document_id);
+CREATE INDEX ix_documents_title_trgm ON documents USING gin (title gin_trgm_ops);
+CREATE INDEX ix_document_versions_file_name_trgm ON document_versions USING gin (original_file_name gin_trgm_ops);
+CREATE INDEX ix_document_folders_name_trgm ON document_folders USING gin (folder_name gin_trgm_ops);
 CREATE INDEX ix_style_docs_document ON style_documents(document_id);
 CREATE INDEX ix_po_docs_document ON purchase_order_documents(document_id);
 CREATE INDEX ix_product_docs_document ON purchase_order_product_documents(document_id);

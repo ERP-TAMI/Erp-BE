@@ -24,23 +24,41 @@
     "migration:run": "npm run typeorm -- migration:run",
     "migration:revert": "npm run typeorm -- migration:revert",
     "migration:show": "npm run typeorm -- migration:show",
-    "verify:start-dev": "node scripts/verify-start-dev.js"
+    "seed:auth": "ts-node -r tsconfig-paths/register src/database/seeds/seed-auth-test-accounts.ts",
+    "bootstrap:accounts": "ts-node -r tsconfig-paths/register src/database/scripts/bootstrap-default-accounts.ts",
+    "seed:stages": "ts-node -r tsconfig-paths/register src/database/seeds/seed-stages.ts",
+    "seed:stage-groups": "ts-node -r tsconfig-paths/register src/database/seeds/seed-stage-groups.ts",
+    "seed:workshops": "ts-node -r tsconfig-paths/register src/database/seeds/seed-workshops.ts",
+    "seed:master-data": "ts-node -r tsconfig-paths/register src/database/seeds/seed-master-data.ts",
+    "seed:master-data:reset": "ts-node -r tsconfig-paths/register src/database/seeds/seed-master-data.ts --reset",
+    "seed:po-demo": "ts-node -r tsconfig-paths/register src/database/seeds/seed-po-demo.ts",
+    "seed:fit-bom-demo": "ts-node -r tsconfig-paths/register src/database/seeds/seed-fit-bom-demo.ts",
+    "verify:start-dev": "node scripts/verify-start-dev.js",
+    "migrate:legacy-uploads": "ts-node -r tsconfig-paths/register src/database/scripts/migrate-legacy-uploads-to-s3.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.600.0",
+    "@aws-sdk/s3-request-presigner": "^3.1128.0",
     "@nestjs/common": "^11.1.29",
     "@nestjs/config": "^4.0.4",
     "@nestjs/core": "^11.1.29",
     "@nestjs/jwt": "^11.0.2",
     "@nestjs/passport": "^11.0.5",
     "@nestjs/platform-express": "^11.1.29",
+    "@nestjs/schedule": "^6.1.3",
     "@nestjs/swagger": "^11.4.5",
+    "@nestjs/throttler": "^6.5.0",
     "@nestjs/typeorm": "^11.0.3",
-    "axios": "^1.7.9",
+    "axios": "1.20.0",
+    "bcryptjs": "^3.0.3",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
+    "cookie-parser": "^1.4.7",
     "dotenv": "^16.4.5",
+    "exceljs": "^4.4.0",
+    "image-size": "^2.0.2",
     "nestjs-pino": "^4.6.1",
+    "nodemailer": "10.6.5",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
     "pg": "^8.12.0",
@@ -54,8 +72,11 @@
     "@nestjs/cli": "^11.0.24",
     "@nestjs/schematics": "^11.1.0",
     "@nestjs/testing": "^11.1.29",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cookie-parser": "^1.4.10",
     "@types/express": "^5.0.0",
     "@types/jest": "^29.5.2",
+    "@types/multer": "^2.2.0",
     "@types/node": "^20.3.1",
     "@types/passport-jwt": "^4.0.1",
     "@types/supertest": "^6.0.0",
@@ -76,7 +97,16 @@
     "typescript": "^5.1.3"
   },
   "overrides": {
-    "js-yaml": "5.2.3"
+    "js-yaml": "5.4.2",
+    "multer": "2.5.0",
+    "exceljs": {
+      "uuid": "11.1.1",
+      "unzipper": "0.12.5"
+    },
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "11.0.12"
+    },
+    "glob": "14.0.6"
   },
   "jest": {
     "moduleFileExtensions": [
