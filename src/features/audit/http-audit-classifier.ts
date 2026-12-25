@@ -86,6 +86,8 @@ export const RESOURCE_LABELS: Record<string, string> = {
   units: 'Đơn vị tính',
   'size-charts': 'Bảng size',
   workshops: 'Xưởng',
+  'production-plans': 'Kế hoạch sản xuất',
+  'workshop-assignments': 'Phân công xưởng NVKH',
   users: 'Người dùng',
   uploads: 'Tệp tải lên',
   notifications: 'Thông báo',
@@ -106,6 +108,12 @@ const KEYWORD_ACTIONS: Record<string, HttpAuditAction> = {
   reorder: 'reorder',
   'password-reset': 'send_account_email',
   'password-setup-email': 'send_account_email',
+  recalculate: 'sync',
+  redistribute: 'sync',
+  'transfer-workshop': 'forward',
+  actuals: 'update',
+  'actual-unlock': 'status_change',
+  import: 'upload',
 };
 
 const UUID_RE =
@@ -126,7 +134,12 @@ export function shouldSkipHttpAudit(method: string, path: string): boolean {
   }
   const segments = segmentsOf(path);
   const last = segments[segments.length - 1];
-  return last === 'refresh' || last === 'presign' || last === 'validate';
+  return (
+    last === 'refresh' ||
+    last === 'presign' ||
+    last === 'validate' ||
+    last === 'forecast'
+  );
 }
 
 export type ResourceRef = { type: string; id: string | null };

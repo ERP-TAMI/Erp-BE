@@ -471,6 +471,32 @@ export class AuditService {
       );
     }
 
+    // Workshop scoping cho NVKH khi xem lịch sử ProductionPlan (tránh lộ xưởng ngoài phạm vi)
+    if (
+      query.aggregateType === 'ProductionPlan' &&
+      requesterRole?.trim().toUpperCase() === 'NVKH'
+    ) {
+      if (!query.aggregateId) {
+        throw new ForbiddenException(
+          'Nhân viên Kế hoạch chỉ được xem lịch sử theo từng kế hoạch thuộc xưởng phụ trách.',
+        );
+      }
+      const allowedRows: Array<{ id: string }> =
+        await this.auditEvents.manager.query(
+          `SELECT p.id
+           FROM production_plans p
+           INNER JOIN user_workshops uw ON uw.workshop_id = p.workshop_id
+           WHERE p.id = $1 AND uw.user_id = $2
+           LIMIT 1`,
+          [query.aggregateId, requesterUserId],
+        );
+      if (allowedRows.length === 0) {
+        throw new ForbiddenException(
+          'Bạn không được phân công phụ trách xưởng của kế hoạch này.',
+        );
+      }
+    }
+
     const page = Math.max(1, query.page ?? 1);
     const limit = Math.max(1, Math.min(100, query.limit ?? 20));
     const skip = (page - 1) * limit;

@@ -32,15 +32,18 @@ describe('schema entities', () => {
       .tables.filter((metadata) => entities.includes(metadata.target as never))
       .map((metadata) => metadata.name);
 
-    expect(entities).toHaveLength(62);
-    expect(new Set(tables).size).toBe(62);
+    expect(entities).toHaveLength(63);
+    expect(new Set(tables).size).toBe(63);
     expect(tables).toEqual(
       expect.arrayContaining([
         'users',
         'user_password_setup_tokens',
+        'user_workshops',
         'materials',
         'purchase_order_products',
         'boms',
+        'production_plans',
+        'production_plan_days',
         'audit_events',
         'http_audit_logs',
       ]),

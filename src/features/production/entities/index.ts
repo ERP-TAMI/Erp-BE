@@ -5,6 +5,7 @@ import { ProductionDocumentImage } from './ProductionDocumentImage.entity';
 import { ProductionDocumentRevision } from './ProductionDocumentRevision.entity';
 import { ProductionPlan } from './ProductionPlan.entity';
 import { ProductionPlanDay } from './ProductionPlanDay.entity';
+import { UserWorkshop } from './UserWorkshop.entity';
 
 export {
   ProductionDocument,
@@ -14,6 +15,7 @@ export {
   ProductionDocumentRevision,
   ProductionPlan,
   ProductionPlanDay,
+  UserWorkshop,
 };
 export const PRODUCTION_ENTITIES = [
   ProductionDocument,
@@ -23,4 +25,5 @@ export const PRODUCTION_ENTITIES = [
   ProductionDocumentRevision,
   ProductionPlan,
   ProductionPlanDay,
+  UserWorkshop,
 ];

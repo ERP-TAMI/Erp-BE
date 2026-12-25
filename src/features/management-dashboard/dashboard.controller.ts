@@ -1,11 +1,13 @@
-import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiForbiddenResponse,
   ApiOkResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { Request } from 'express';
 import { Auth } from '../../common/decorators/auth.decorator';
+import { RequestUser } from '../auth/jwt-payload.type';
 import { DashboardSummaryQueryDto } from './dto/dashboard-summary-query.dto';
 import { ManagementDashboardSummaryDto } from './dto/management-dashboard-summary.dto';
 import { DashboardAccessGuard } from './dashboard-access.guard';
@@ -28,7 +30,8 @@ export class DashboardController {
   })
   getSummary(
     @Query() query: DashboardSummaryQueryDto,
+    @Req() req: Request & { user: RequestUser },
   ): Promise<ManagementDashboardSummaryDto> {
-    return this.managementDashboardService.getBusinessSummary(query);
+    return this.managementDashboardService.getBusinessSummary(query, req.user);
   }
 }

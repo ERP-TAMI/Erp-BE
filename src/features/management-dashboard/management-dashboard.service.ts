@@ -1,5 +1,7 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Optional } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import { RequestUser } from '../auth/jwt-payload.type';
+import { ProductionPlansService } from '../production/plans/production-plans.service';
 import { ManagementDashboardSummaryDto } from './dto/management-dashboard-summary.dto';
 import { DashboardSummaryQueryDto } from './dto/dashboard-summary-query.dto';
 import { ManagementPurchaseOrdersQueryDto } from './dto/management-purchase-orders-query.dto';
@@ -39,23 +41,30 @@ type PurchaseOrdersOverviewRow = {
 
 @Injectable()
 export class ManagementDashboardService {
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    @Optional()
+    private readonly productionPlansService?: ProductionPlansService,
+  ) {}
 
   async getSummary(
     period: DashboardSummaryQueryDto,
+    requester?: RequestUser,
   ): Promise<ManagementDashboardSummaryDto> {
-    return this.getDashboardSummary(period, true);
+    return this.getDashboardSummary(period, true, requester);
   }
 
   async getBusinessSummary(
     period: DashboardSummaryQueryDto,
+    requester?: RequestUser,
   ): Promise<ManagementDashboardSummaryDto> {
-    return this.getDashboardSummary(period, false);
+    return this.getDashboardSummary(period, false, requester);
   }
 
   private async getDashboardSummary(
     period: DashboardSummaryQueryDto,
     includeAdminMetrics: boolean,
+    requester?: RequestUser,
   ): Promise<ManagementDashboardSummaryDto> {
     const { periodStart, periodEnd, periodEndExclusive } =
       await this.getPeriodBounds(period);
@@ -524,6 +533,35 @@ export class ManagementDashboardService {
 
     if (includeAdminMetrics) {
       result.activeEmployees = Number(summary.active_employees);
+    }
+
+    const canViewPlans =
+      requester &&
+      (requester.roleCode?.toUpperCase() === 'SA' ||
+        requester.permissions?.includes('production_plans.view'));
+
+    if (this.productionPlansService && requester && canViewPlans) {
+      const [startYear, startMonth] = periodStart.split('-').map(Number);
+      const viewMode = period.periodType === 'year' ? '12m' : '1m';
+      const plansData = await this.productionPlansService.findAll(requester, {
+        viewMode,
+        year: startYear,
+        month: startMonth,
+      });
+      result.productionProgress = {
+        activePlanCount: plansData.summary.planCount,
+        totalPlannedQuantity: plansData.summary.totalPlannedQuantity,
+        totalActualQuantity: plansData.summary.totalActualQuantity,
+        paceRateToDate: plansData.summary.overallPaceRate,
+        paceHealth: plansData.summary.overallPaceHealth,
+        healthBreakdown: {
+          green: plansData.summary.healthCounts.green,
+          yellow: plansData.summary.healthCounts.yellow,
+          red: plansData.summary.healthCounts.red,
+        },
+        offTrackCount: plansData.summary.feasibilityCounts.off_track,
+        atRiskCount: plansData.summary.feasibilityCounts.at_risk,
+      };
     }
 
     return result;

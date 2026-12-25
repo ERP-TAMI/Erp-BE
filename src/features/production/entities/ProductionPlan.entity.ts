@@ -8,7 +8,7 @@ export class ProductionPlan {
   @Column({ type: 'uuid', name: 'product_id' })
   productId: string;
 
-  @Column({ type: 'uuid', nullable: true, name: 'workshop_id' })
+  @Column({ type: 'uuid', name: 'workshop_id' })
   workshopId: string;
 
   @Column({ type: 'smallint', name: 'plan_month' })
@@ -21,16 +21,25 @@ export class ProductionPlan {
   plannedQuantity: number;
 
   @Column({ type: 'date', nullable: true, name: 'start_date' })
-  startDate: Date;
+  startDate: string | Date | null;
 
   @Column({ type: 'date', nullable: true, name: 'end_date' })
-  endDate: Date;
+  endDate: string | Date | null;
 
   @Column({ type: 'text', nullable: true })
-  note: string;
+  note: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true, name: 'actual_unlock_until' })
+  actualUnlockUntil: Date | null;
+
+  @Column({ type: 'bigint', default: 1, name: 'row_version' })
+  rowVersion: number;
 
   @Column({ type: 'uuid', nullable: true, name: 'created_by' })
-  createdBy: string;
+  createdBy: string | null;
+
+  @Column({ type: 'uuid', nullable: true, name: 'updated_by' })
+  updatedBy: string | null;
 
   @Column({ type: 'timestamptz', name: 'created_at' })
   createdAt: Date;

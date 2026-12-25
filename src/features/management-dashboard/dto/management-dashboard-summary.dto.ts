@@ -165,4 +165,16 @@ export class ManagementDashboardSummaryDto {
 
   @ApiProperty({ example: 24, minimum: 0, required: false })
   activeEmployees?: number;
+
+  @ApiProperty({ required: false })
+  productionProgress?: {
+    activePlanCount: number;
+    totalPlannedQuantity: number;
+    totalActualQuantity: number;
+    paceRateToDate: number | null;
+    paceHealth: 'green' | 'yellow' | 'red' | 'in_progress' | 'neutral';
+    healthBreakdown: { green: number; yellow: number; red: number };
+    offTrackCount: number;
+    atRiskCount: number;
+  };
 }
