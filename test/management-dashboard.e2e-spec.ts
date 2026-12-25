@@ -93,10 +93,16 @@ describe('Management dashboard API (e2e)', () => {
       .expect(200)
       .expect(summary);
 
-    expect(managementDashboardService.getSummary).toHaveBeenCalledWith({
-      periodType: 'month',
-      month: '2026-09',
-    });
+    expect(managementDashboardService.getSummary).toHaveBeenCalledWith(
+      {
+        periodType: 'month',
+        month: '2026-09',
+      },
+      {
+        roleCode: 'SA',
+        permissions: ['management.area.access'],
+      },
+    );
   });
 
   it('allows another role explicitly granted management access to read both endpoints', async () => {
