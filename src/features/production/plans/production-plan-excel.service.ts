@@ -1,4 +1,8 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as ExcelJS from 'exceljs';
 import { DataSource, In, Repository } from 'typeorm';
@@ -12,6 +16,7 @@ import { ErrorCode } from '../../../common/enums/error-code.enum';
 import { validateFileMagicBytes } from '../../../common/utils/file-magic-bytes.util';
 import { assertAllowedFile } from '../../../common/utils/file-validation';
 import { AuditService } from '../../audit/audit.service';
+import { EntityFieldChange } from '../../audit/entity-diff.util';
 import { RequestUser } from '../../auth/jwt-payload.type';
 import { Workshop } from '../../master-data/entities/Workshop.entity';
 import { PurchaseOrder } from '../../purchase-orders/entities/PurchaseOrder.entity';
@@ -22,6 +27,8 @@ import { ExportProductionPlansDto, ImportProductionPlansDto } from './dto';
 import {
   formatIsoDate,
   getDaysInMonth,
+  getMonthEndDate,
+  getTodayVN,
   isDateInYearMonth,
   isSunday,
   isValidIsoDate,
@@ -79,6 +86,7 @@ export type ImportPreviewItem = {
   plannedQuantity: number;
   scheduledQuantity: number;
   action: 'create' | 'update';
+  skippedLockedDates?: string[];
 };
 
 export type ImportPlansResponse = {
@@ -135,12 +143,23 @@ function cellToString(val: ExcelJS.CellValue): string {
   return String(val).trim();
 }
 
-function cellToOptionalInt(val: ExcelJS.CellValue): number | null {
-  const str = cellToString(val);
+export function cellToOptionalInt(val: ExcelJS.CellValue): number | null {
+  const raw =
+    val !== null && typeof val === 'object' && 'result' in val
+      ? (val.result as ExcelJS.CellValue)
+      : val;
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) ? raw : Number.NaN;
+  }
+
+  const str = cellToString(raw);
   if (!str) return null;
-  const num = Number(str.replace(/,/g, ''));
-  if (!Number.isFinite(num) || !Number.isInteger(num)) return Number.NaN;
-  return num;
+  if (/^\d+$/.test(str)) return Number(str);
+  // 1.000 | 1,000 | 1.234.567: cùng một dấu, mỗi nhóm đủ 3 chữ số
+  if (/^\d{1,3}([.,])\d{3}(?:\1\d{3})*$/.test(str)) {
+    return Number(str.replace(/[.,]/g, ''));
+  }
+  return Number.NaN;
 }
 
 @Injectable()
@@ -188,7 +207,10 @@ export class ProductionPlanExcelService {
         data.items,
       );
     } else {
-      const first = data.meta.periods[0];
+      const first =
+        data.meta.periods.find(
+          (p) => p.year === query.year && p.month === query.month,
+        ) ?? data.meta.periods[0];
       const sheetName = first
         ? `KHSX_T${String(first.month).padStart(2, '0')}_${first.year}`
         : 'KHSX';
@@ -208,7 +230,12 @@ export class ProductionPlanExcelService {
     this.buildSummaryKpiSheet(workbook, data.summary, data.items);
 
     const arrayBuffer = await workbook.xlsx.writeBuffer();
-    const firstPeriod = data.meta.periods[0];
+    const firstPeriod =
+      format === 'single_month'
+        ? (data.meta.periods.find(
+            (p) => p.year === query.year && p.month === query.month,
+          ) ?? data.meta.periods[0])
+        : data.meta.periods[0];
     const suffix = firstPeriod
       ? `${firstPeriod.year}-${String(firstPeriod.month).padStart(2, '0')}`
       : 'export';
@@ -610,14 +637,29 @@ export class ProductionPlanExcelService {
         ? []
         : await this.daysRepo.find({
             where: { productionPlanId: In(existingPlanIds) },
-            select: ['productionPlanId', 'actualQuantity'],
+            select: [
+              'productionPlanId',
+              'planDate',
+              'actualQuantity',
+              'isManualOverride',
+            ],
           });
     const actualByPlanId = new Map<string, number>();
+    const lockedDatesByPlanId = new Map<string, Set<string>>();
+    const todayVN = getTodayVN();
     for (const d of existingDays) {
       actualByPlanId.set(
         d.productionPlanId,
         (actualByPlanId.get(d.productionPlanId) ?? 0) + d.actualQuantity,
       );
+      if (d.isManualOverride) {
+        const dStr = toIsoDateString(d.planDate);
+        if (dStr) {
+          const set = lockedDatesByPlanId.get(d.productionPlanId) ?? new Set();
+          set.add(dStr);
+          lockedDatesByPlanId.set(d.productionPlanId, set);
+        }
+      }
     }
 
     const errors: ImportRowError[] = [];
@@ -836,12 +878,11 @@ export class ProductionPlanExcelService {
             });
             continue;
           }
-          if (val > 0) {
-            days.push({
-              planDate: formatIsoDate(yearVal, monthVal, d),
-              plannedQuantity: val,
-            });
-          }
+          // Giữ cả số 0 điền rõ ràng để phân biệt với ô trống (null)
+          days.push({
+            planDate: formatIsoDate(yearVal, monthVal, d),
+            plannedQuantity: val,
+          });
         }
       }
 
@@ -862,6 +903,37 @@ export class ProductionPlanExcelService {
         const existingActualTotal = existingPlan
           ? (actualByPlanId.get(existingPlan.id) ?? 0)
           : 0;
+
+        if (!existingPlan) {
+          const pastMonth = getMonthEndDate(yearVal, monthVal) < todayVN;
+          const pastDay = days.find(
+            (d) => d.plannedQuantity > 0 && d.planDate < todayVN,
+          );
+          if (pastMonth || pastDay) {
+            errors.push({
+              rowNumber: rowNum,
+              column: pastMonth
+                ? 'Tháng'
+                : `Ngày ${Number(pastDay!.planDate.slice(-2))}`,
+              code: ErrorCode.PAST_PLAN_PERIOD_NOT_ALLOWED,
+              message: pastMonth
+                ? `Không được lập kế hoạch mới cho tháng quá khứ (${String(monthVal).padStart(2, '0')}/${yearVal}).`
+                : `Không được lập kế hoạch mới cho ngày quá khứ (${pastDay!.planDate}).`,
+            });
+          }
+        } else if (mode === 'PATCH') {
+          const mergedStart =
+            startDate ?? toIsoDateString(existingPlan.startDate);
+          const mergedEnd = endDate ?? toIsoDateString(existingPlan.endDate);
+          if (mergedStart && mergedEnd && mergedStart > mergedEnd) {
+            errors.push({
+              rowNumber: rowNum,
+              column: 'Ngày bắt đầu',
+              code: ErrorCode.INVALID_DATE_RANGE,
+              message: `Sau khi gộp với kế hoạch hiện có, ngày bắt đầu (${mergedStart}) lớn hơn ngày kết thúc (${mergedEnd}).`,
+            });
+          }
+        }
 
         if (
           mode === 'REPLACE_MONTH' &&
@@ -899,17 +971,30 @@ export class ProductionPlanExcelService {
     }
 
     const errorRowSet = new Set(errors.map((e) => e.rowNumber));
-    const previewItems: ImportPreviewItem[] = parsedRows.map((r) => ({
-      rowNumber: r.rowNumber,
-      poCode: r.poCode,
-      productCode: r.productCode,
-      workshopCode: r.workshopCode,
-      planYear: r.planYear,
-      planMonth: r.planMonth,
-      plannedQuantity: r.plannedQuantity,
-      scheduledQuantity: r.days.reduce((sum, d) => sum + d.plannedQuantity, 0),
-      action: r.existingPlan ? 'update' : 'create',
-    }));
+    const previewItems: ImportPreviewItem[] = parsedRows.map((r) => {
+      const lockedSet =
+        r.existingPlan && mode === 'PATCH'
+          ? lockedDatesByPlanId.get(r.existingPlan.id)
+          : undefined;
+      const skippedLockedDates = lockedSet
+        ? r.days.map((d) => d.planDate).filter((dStr) => lockedSet.has(dStr))
+        : [];
+      return {
+        rowNumber: r.rowNumber,
+        poCode: r.poCode,
+        productCode: r.productCode,
+        workshopCode: r.workshopCode,
+        planYear: r.planYear,
+        planMonth: r.planMonth,
+        plannedQuantity: r.plannedQuantity,
+        scheduledQuantity: r.days.reduce(
+          (sum, d) => sum + d.plannedQuantity,
+          0,
+        ),
+        action: r.existingPlan ? 'update' : 'create',
+        ...(skippedLockedDates.length > 0 ? { skippedLockedDates } : {}),
+      };
+    });
 
     const summary = {
       totalRows,
@@ -939,33 +1024,61 @@ export class ProductionPlanExcelService {
       const planRepo = manager.getRepository(ProductionPlan);
       const dayRepo = manager.getRepository(ProductionPlanDay);
       const now = new Date();
+      const replaceMonth = mode === 'REPLACE_MONTH';
 
       for (const item of parsedRows) {
         touchedWorkshopIds.add(item.workshopId);
         touchedPeriods.push({ year: item.planYear, month: item.planMonth });
 
-        let targetPlan = item.existingPlan;
+        let targetPlan = await planRepo.findOne({
+          where: {
+            productId: item.productId,
+            workshopId: item.workshopId,
+            planYear: item.planYear,
+            planMonth: item.planMonth,
+          },
+          lock: { mode: 'pessimistic_write' },
+        });
+
         if (!targetPlan) {
-          targetPlan = await planRepo.save(
-            planRepo.create({
-              productId: item.productId,
-              workshopId: item.workshopId,
-              planYear: item.planYear,
-              planMonth: item.planMonth,
-              plannedQuantity: item.plannedQuantity,
-              startDate: item.startDate,
-              endDate: item.endDate,
-              note: item.note,
-              rowVersion: 1,
-              createdBy: actor.id,
-              updatedBy: actor.id,
-              createdAt: now,
-              updatedAt: now,
-            }),
-          );
-          if (item.days.length > 0) {
+          try {
+            targetPlan = await planRepo.save(
+              planRepo.create({
+                productId: item.productId,
+                workshopId: item.workshopId,
+                planYear: item.planYear,
+                planMonth: item.planMonth,
+                plannedQuantity: item.plannedQuantity,
+                startDate: item.startDate,
+                endDate: item.endDate,
+                note: item.note,
+                rowVersion: 1,
+                createdBy: actor.id,
+                updatedBy: actor.id,
+                createdAt: now,
+                updatedAt: now,
+              }),
+            );
+          } catch (err: unknown) {
+            const pgErr = err as {
+              code?: string;
+              driverError?: { code?: string };
+            };
+            if (
+              pgErr?.code === '23505' ||
+              pgErr?.driverError?.code === '23505'
+            ) {
+              throw new ConflictException({
+                code: ErrorCode.DUPLICATE_PRODUCTION_PLAN,
+                message: `Sản phẩm ${item.productCode} tại xưởng ${item.workshopCode} tháng ${String(item.planMonth).padStart(2, '0')}/${item.planYear} vừa được người khác tạo. Vui lòng thử lại.`,
+              });
+            }
+            throw err;
+          }
+          const initialDays = item.days.filter((d) => d.plannedQuantity > 0);
+          if (initialDays.length > 0) {
             await dayRepo.save(
-              item.days.map((d) =>
+              initialDays.map((d) =>
                 dayRepo.create({
                   productionPlanId: targetPlan!.id,
                   planDate: d.planDate,
@@ -990,14 +1103,35 @@ export class ProductionPlanExcelService {
                 oldValue: null,
                 newValue: item.plannedQuantity,
               },
+              ...initialDays.map((d) => ({
+                fieldName: `${d.planDate}::plannedQuantityDay`,
+                oldValue: 0,
+                newValue: d.plannedQuantity,
+              })),
             ],
           });
         } else {
           const oldPlanned = targetPlan.plannedQuantity;
           targetPlan.plannedQuantity = item.plannedQuantity;
-          targetPlan.startDate = item.startDate;
-          targetPlan.endDate = item.endDate;
-          targetPlan.note = item.note;
+          if (replaceMonth || item.startDate !== null) {
+            targetPlan.startDate = item.startDate;
+          }
+          if (replaceMonth || item.endDate !== null) {
+            targetPlan.endDate = item.endDate;
+          }
+          if (replaceMonth || item.note !== null) {
+            targetPlan.note = item.note;
+          }
+
+          const finalStart = toIsoDateString(targetPlan.startDate);
+          const finalEnd = toIsoDateString(targetPlan.endDate);
+          if (finalStart && finalEnd && finalStart > finalEnd) {
+            throw new BadRequestException({
+              code: ErrorCode.INVALID_DATE_RANGE,
+              message: `Dòng ${item.rowNumber}: Ngày bắt đầu (${finalStart}) không được lớn hơn ngày kết thúc (${finalEnd}).`,
+            });
+          }
+
           targetPlan.rowVersion = Number(targetPlan.rowVersion) + 1;
           targetPlan.updatedBy = actor.id;
           targetPlan.updatedAt = now;
@@ -1014,12 +1148,28 @@ export class ProductionPlanExcelService {
           );
 
           const toSave: ProductionPlanDay[] = [];
+          const dayChanges: EntityFieldChange[] = [];
+
           for (const [dStr, qty] of incomingByDate.entries()) {
             const existing = byDate.get(dStr);
             if (existing) {
-              existing.plannedQuantity = qty;
-              toSave.push(existing);
-            } else {
+              if (!replaceMonth && existing.isManualOverride) continue;
+              if (existing.plannedQuantity !== qty) {
+                dayChanges.push({
+                  fieldName: `${dStr}::plannedQuantityDay`,
+                  oldValue: existing.plannedQuantity,
+                  newValue: qty,
+                });
+                existing.plannedQuantity = qty;
+                if (replaceMonth) existing.isManualOverride = false;
+                toSave.push(existing);
+              }
+            } else if (qty > 0) {
+              dayChanges.push({
+                fieldName: `${dStr}::plannedQuantityDay`,
+                oldValue: 0,
+                newValue: qty,
+              });
               toSave.push(
                 dayRepo.create({
                   productionPlanId: targetPlan.id,
@@ -1031,10 +1181,19 @@ export class ProductionPlanExcelService {
               );
             }
           }
-          for (const [dStr, existing] of byDate.entries()) {
-            if (!incomingByDate.has(dStr) && existing.plannedQuantity !== 0) {
-              existing.plannedQuantity = 0;
-              toSave.push(existing);
+
+          if (replaceMonth) {
+            for (const [dStr, existing] of byDate.entries()) {
+              if (!incomingByDate.has(dStr) && existing.plannedQuantity !== 0) {
+                dayChanges.push({
+                  fieldName: `${dStr}::plannedQuantityDay`,
+                  oldValue: existing.plannedQuantity,
+                  newValue: 0,
+                });
+                existing.plannedQuantity = 0;
+                existing.isManualOverride = false;
+                toSave.push(existing);
+              }
             }
           }
           if (toSave.length > 0) await dayRepo.save(toSave);
@@ -1053,6 +1212,7 @@ export class ProductionPlanExcelService {
                 oldValue: oldPlanned,
                 newValue: item.plannedQuantity,
               },
+              ...dayChanges,
             ],
           });
         }

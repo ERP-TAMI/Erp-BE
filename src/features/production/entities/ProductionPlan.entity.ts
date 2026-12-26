@@ -32,6 +32,12 @@ export class ProductionPlan {
   @Column({ type: 'timestamptz', nullable: true, name: 'actual_unlock_until' })
   actualUnlockUntil: Date | null;
 
+  @Column({ type: 'uuid', nullable: true, name: 'spillover_from_plan_id' })
+  spilloverFromPlanId: string | null;
+
+  @Column({ type: 'int', default: 0, name: 'spillover_quantity' })
+  spilloverQuantity: number;
+
   @Column({ type: 'bigint', default: 1, name: 'row_version' })
   rowVersion: number;
 

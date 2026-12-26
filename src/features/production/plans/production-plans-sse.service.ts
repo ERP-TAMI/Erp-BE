@@ -56,6 +56,7 @@ export class ProductionPlansSseService implements OnModuleDestroy {
     );
     if (userConnections.length >= MAX_CONNECTIONS_PER_USER) {
       const oldest = userConnections[0];
+      oldest.subject.next({ event: 'connection:replaced', data: '{}' });
       oldest.subject.complete();
       this.clients.delete(oldest.connectionId);
     }

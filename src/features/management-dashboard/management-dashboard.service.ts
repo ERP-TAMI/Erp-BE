@@ -541,26 +541,32 @@ export class ManagementDashboardService {
         requester.permissions?.includes('production_plans.view'));
 
     if (this.productionPlansService && requester && canViewPlans) {
-      const [startYear, startMonth] = periodStart.split('-').map(Number);
-      const viewMode = period.periodType === 'year' ? '12m' : '1m';
-      const plansData = await this.productionPlansService.findAll(requester, {
-        viewMode,
-        year: startYear,
-        month: startMonth,
-      });
+      const summaryRange =
+        period.periodType === 'all'
+          ? {}
+          : {
+              fromYear: Number(periodStart.slice(0, 4)),
+              fromMonth: Number(periodStart.slice(5, 7)),
+              toYear: Number(periodEnd.slice(0, 4)),
+              toMonth: Number(periodEnd.slice(5, 7)),
+            };
+      const plansSummary = await this.productionPlansService.getProgressSummary(
+        requester,
+        summaryRange,
+      );
       result.productionProgress = {
-        activePlanCount: plansData.summary.planCount,
-        totalPlannedQuantity: plansData.summary.totalPlannedQuantity,
-        totalActualQuantity: plansData.summary.totalActualQuantity,
-        paceRateToDate: plansData.summary.overallPaceRate,
-        paceHealth: plansData.summary.overallPaceHealth,
+        activePlanCount: plansSummary.planCount,
+        totalPlannedQuantity: plansSummary.totalPlannedQuantity,
+        totalActualQuantity: plansSummary.totalActualQuantity,
+        paceRateToDate: plansSummary.overallPaceRate,
+        paceHealth: plansSummary.overallPaceHealth,
         healthBreakdown: {
-          green: plansData.summary.healthCounts.green,
-          yellow: plansData.summary.healthCounts.yellow,
-          red: plansData.summary.healthCounts.red,
+          green: plansSummary.healthCounts.green,
+          yellow: plansSummary.healthCounts.yellow,
+          red: plansSummary.healthCounts.red,
         },
-        offTrackCount: plansData.summary.feasibilityCounts.off_track,
-        atRiskCount: plansData.summary.feasibilityCounts.at_risk,
+        offTrackCount: plansSummary.feasibilityCounts.off_track,
+        atRiskCount: plansSummary.feasibilityCounts.at_risk,
       };
     }
 

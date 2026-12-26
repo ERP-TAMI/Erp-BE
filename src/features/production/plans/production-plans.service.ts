@@ -617,6 +617,74 @@ export class ProductionPlansService {
     };
   }
 
+  async getProgressSummary(
+    user: RequestUser,
+    range: {
+      fromYear?: number;
+      fromMonth?: number;
+      toYear?: number;
+      toMonth?: number;
+    },
+  ): Promise<ProductionPlansListResponse['summary']> {
+    const scope = await this.policy.resolveWorkshopScope(user);
+    if (scope.mode === 'SCOPED' && scope.workshopIds.length === 0) {
+      return this.metricsService.computeSummaryKpi([]);
+    }
+
+    const qb = this.plansRepo.createQueryBuilder('plan');
+    if (
+      range.fromYear !== undefined &&
+      range.fromMonth !== undefined &&
+      range.toYear !== undefined &&
+      range.toMonth !== undefined
+    ) {
+      const fromKey = range.fromYear * 12 + range.fromMonth;
+      const toKey = range.toYear * 12 + range.toMonth;
+      qb.andWhere(
+        '(plan.plan_year * 12 + plan.plan_month) BETWEEN :fromKey AND :toKey',
+        { fromKey, toKey },
+      );
+    }
+
+    if (scope.mode === 'SCOPED') {
+      qb.andWhere('plan.workshopId IN (:...wsIds)', {
+        wsIds: scope.workshopIds,
+      });
+    }
+
+    const plans = await qb.getMany();
+    if (plans.length === 0) {
+      return this.metricsService.computeSummaryKpi([]);
+    }
+
+    const hydrated = await this.hydratePlans(plans, getTodayVN());
+    return this.metricsService.computeSummaryKpi(hydrated);
+  }
+
+  async lockPlanOrThrow(
+    manager: EntityManager,
+    id: string,
+    rowVersion?: number,
+  ): Promise<ProductionPlan> {
+    const plan = await manager.getRepository(ProductionPlan).findOne({
+      where: { id },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!plan) {
+      throw new NotFoundException({
+        code: ErrorCode.PRODUCTION_PLAN_NOT_FOUND,
+        message: 'Không tìm thấy dòng kế hoạch sản xuất.',
+      });
+    }
+    if (rowVersion !== undefined && Number(plan.rowVersion) !== rowVersion) {
+      throw new ConflictException({
+        code: ErrorCode.STALE_PLAN_VERSION,
+        message: 'Dòng kế hoạch đã được người khác cập nhật. Vui lòng tải lại.',
+      });
+    }
+    return plan;
+  }
+
   async findOne(
     user: RequestUser,
     id: string,
@@ -913,7 +981,25 @@ export class ProductionPlansService {
             });
           }
 
-          const daysInput = this.resolveInitialDays(m, workshop.dailyCapacity);
+          if (!m.planId && existing) {
+            throw new ConflictException({
+              code: ErrorCode.DUPLICATE_PRODUCTION_PLAN,
+              message: `Sản phẩm ${product.productCode} đã có kế hoạch tại ${workshop.name} trong tháng ${String(m.planMonth).padStart(2, '0')}/${m.planYear}.`,
+              details: {
+                planId: existing.id,
+                rowVersion: Number(existing.rowVersion),
+                plannedQuantity: existing.plannedQuantity,
+                planYear: m.planYear,
+                planMonth: m.planMonth,
+              },
+            });
+          }
+
+          const touchesDays =
+            m.days !== undefined || m.distributionMode !== undefined;
+          const daysInput = touchesDays
+            ? this.resolveInitialDays(m, workshop.dailyCapacity)
+            : [];
 
           if (!existing) {
             this.assertNotPastForNewPlan(
@@ -922,23 +1008,40 @@ export class ProductionPlansService {
               daysInput,
               todayVN,
             );
-            existing = await planRepo.save(
-              planRepo.create({
-                productId: dto.productId,
-                workshopId: dto.workshopId,
-                planYear: m.planYear,
-                planMonth: m.planMonth,
-                plannedQuantity: m.plannedQuantity,
-                startDate: m.startDate ?? null,
-                endDate: m.endDate ?? null,
-                note: m.note?.trim() || null,
-                rowVersion: 1,
-                createdBy: actor.id,
-                updatedBy: actor.id,
-                createdAt: now,
-                updatedAt: now,
-              }),
-            );
+            try {
+              existing = await planRepo.save(
+                planRepo.create({
+                  productId: dto.productId,
+                  workshopId: dto.workshopId,
+                  planYear: m.planYear,
+                  planMonth: m.planMonth,
+                  plannedQuantity: m.plannedQuantity,
+                  startDate: m.startDate ?? null,
+                  endDate: m.endDate ?? null,
+                  note: m.note?.trim() || null,
+                  rowVersion: 1,
+                  createdBy: actor.id,
+                  updatedBy: actor.id,
+                  createdAt: now,
+                  updatedAt: now,
+                }),
+              );
+            } catch (err: unknown) {
+              const pgErr = err as {
+                code?: string;
+                driverError?: { code?: string };
+              };
+              if (
+                pgErr?.code === '23505' ||
+                pgErr?.driverError?.code === '23505'
+              ) {
+                throw new ConflictException({
+                  code: ErrorCode.DUPLICATE_PRODUCTION_PLAN,
+                  message: `Sản phẩm ${product.productCode} đã có kế hoạch tại ${workshop.name} trong tháng ${String(m.planMonth).padStart(2, '0')}/${m.planYear}.`,
+                });
+              }
+              throw err;
+            }
             if (daysInput.length > 0) {
               await dayRepo.save(
                 daysInput.map((d) =>
@@ -966,13 +1069,21 @@ export class ProductionPlansService {
                   oldValue: null,
                   newValue: m.plannedQuantity,
                 },
+                ...daysInput.map((d) => ({
+                  fieldName: `${d.planDate}::plannedQuantityDay`,
+                  oldValue: 0,
+                  newValue: d.plannedQuantity,
+                })),
               ],
             });
           } else {
-            if (
-              m.rowVersion !== undefined &&
-              Number(existing.rowVersion) !== m.rowVersion
-            ) {
+            if (m.rowVersion === undefined) {
+              throw new BadRequestException({
+                code: ErrorCode.VALIDATION_ERROR,
+                message: `Thiếu rowVersion khi cập nhật kế hoạch tháng ${String(m.planMonth).padStart(2, '0')}/${m.planYear}.`,
+              });
+            }
+            if (Number(existing.rowVersion) !== m.rowVersion) {
               throw new ConflictException({
                 code: ErrorCode.STALE_PLAN_VERSION,
                 message: `Kế hoạch tháng ${String(m.planMonth).padStart(2, '0')}/${m.planYear} đã được người khác cập nhật. Vui lòng tải lại.`,
@@ -988,12 +1099,14 @@ export class ProductionPlansService {
             existing.updatedAt = now;
             await planRepo.save(existing);
 
-            await this.upsertPlanDaysPreservingActuals(
-              manager,
-              existing.id,
-              daysInput,
-              true,
-            );
+            const dayChanges = touchesDays
+              ? await this.upsertPlanDaysPreservingActuals(
+                  manager,
+                  existing.id,
+                  daysInput,
+                  true,
+                )
+              : [];
 
             await this.auditService.recordEntityChange(manager, {
               aggregateType: 'ProductionPlan',
@@ -1009,6 +1122,7 @@ export class ProductionPlansService {
                   oldValue: oldPlanned,
                   newValue: m.plannedQuantity,
                 },
+                ...dayChanges,
               ],
             });
           }
@@ -1441,8 +1555,18 @@ export class ProductionPlansService {
     await this.dataSource.transaction(async (manager) => {
       const dayRepo = manager.getRepository(ProductionPlanDay);
       const planRepo = manager.getRepository(ProductionPlan);
+      const lockedPlan = await planRepo.findOne({
+        where: { id: plan.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedPlan) {
+        throw new NotFoundException({
+          code: ErrorCode.PRODUCTION_PLAN_NOT_FOUND,
+          message: 'Kế hoạch này vừa bị xóa. Vui lòng tải lại.',
+        });
+      }
       const existingDays = await dayRepo.find({
-        where: { productionPlanId: plan.id },
+        where: { productionPlanId: lockedPlan.id },
       });
       const byDate = new Map(
         existingDays.map((d) => [toIsoDateString(d.planDate) ?? '', d]),
@@ -1529,90 +1653,100 @@ export class ProductionPlansService {
       });
     }
 
-    const [days, workshop, product] = await Promise.all([
-      this.daysRepo.find({ where: { productionPlanId: plan.id } }),
+    const [workshop, product] = await Promise.all([
       this.workshopsRepo.findOne({ where: { id: plan.workshopId } }),
       this.poProductsRepo.findOne({ where: { id: plan.productId } }),
     ]);
 
-    const daysWithActual = days
-      .filter((d) => d.actualQuantity > 0)
-      .sort((a, b) =>
-        (toIsoDateString(a.planDate) ?? '').localeCompare(
-          toIsoDateString(b.planDate) ?? '',
-        ),
-      );
-    const totalActualQuantity = daysWithActual.reduce(
-      (sum, d) => sum + d.actualQuantity,
-      0,
-    );
-
-    if (totalActualQuantity > 0 && !force) {
-      throw new ConflictException({
-        code: ErrorCode.PLAN_HAS_ACTUAL_PRODUCTION,
-        message: `Kế hoạch này đã có ${totalActualQuantity} sản phẩm thực tế trong ${daysWithActual.length} ngày tại ${workshop?.name ?? 'xưởng'}. Nếu xóa sẽ mất toàn bộ dữ liệu lịch sử sản xuất xưởng.`,
-        details: {
-          planId: plan.id,
-          productCode: product?.productCode ?? '',
-          productName: product?.productName ?? '',
-          workshopName: workshop?.name ?? '',
-          planYear: plan.planYear,
-          planMonth: plan.planMonth,
-          totalActualQuantity,
-          daysWithActualCount: daysWithActual.length,
-        },
-      });
-    }
-
     const label = await this.buildPlanTargetLabel(plan);
 
-    await this.dataSource.transaction(async (manager) => {
-      const changes: EntityFieldChange[] = [
-        {
-          fieldName: 'workshopName',
-          oldValue: workshop
-            ? `${workshop.workshopCode} - ${workshop.name}`
-            : plan.workshopId,
-          newValue: null,
-        },
-        {
-          fieldName: 'plannedQuantity',
-          oldValue: plan.plannedQuantity,
-          newValue: null,
-        },
-        {
-          fieldName: 'deletedActualTotal',
-          oldValue: totalActualQuantity,
-          newValue: 0,
-        },
-      ];
-
-      // Chụp toàn bộ các ngày đã có sản lượng thực tế vào vết kiểm toán trước khi xóa
-      for (const d of daysWithActual) {
-        const dateStr = toIsoDateString(d.planDate) ?? '';
-        changes.push({
-          fieldName: `${dateStr}::actualQuantityDay`,
-          oldValue: d.actualQuantity,
-          newValue: null,
+    const totalActualQuantity = await this.dataSource.transaction(
+      async (manager) => {
+        const lockedPlan = await this.lockPlanOrThrow(manager, plan.id);
+        const days = await manager.getRepository(ProductionPlanDay).find({
+          where: { productionPlanId: lockedPlan.id },
         });
-      }
 
-      await this.auditService.recordEntityChange(manager, {
-        aggregateType: 'ProductionPlan',
-        aggregateId: plan.id,
-        actorId: actor.id,
-        actorRole: actor.roleCode,
-        targetLabel: label,
-        eventType: AuditEventType.DELETED,
-        reason:
-          totalActualQuantity > 0
-            ? `Xóa kế hoạch đã xác nhận mất toàn bộ dữ liệu sản lượng thực tế xưởng (${totalActualQuantity} sp trong ${daysWithActual.length} ngày)`
-            : 'Xóa kế hoạch sản xuất (chưa phát sinh sản lượng thực tế)',
-        changes,
-      });
+        const daysWithActual = days
+          .filter((d) => d.actualQuantity > 0)
+          .sort((a, b) =>
+            (toIsoDateString(a.planDate) ?? '').localeCompare(
+              toIsoDateString(b.planDate) ?? '',
+            ),
+          );
+        const actualTotal = daysWithActual.reduce(
+          (sum, d) => sum + d.actualQuantity,
+          0,
+        );
 
-      await manager.getRepository(ProductionPlan).delete({ id: plan.id });
-    });
+        if (actualTotal > 0 && !force) {
+          throw new ConflictException({
+            code: ErrorCode.PLAN_HAS_ACTUAL_PRODUCTION,
+            message: `Kế hoạch này đã có ${actualTotal} sản phẩm thực tế trong ${daysWithActual.length} ngày tại ${workshop?.name ?? 'xưởng'}. Nếu xóa sẽ mất toàn bộ dữ liệu lịch sử sản xuất xưởng.`,
+            details: {
+              planId: lockedPlan.id,
+              productCode: product?.productCode ?? '',
+              productName: product?.productName ?? '',
+              workshopName: workshop?.name ?? '',
+              planYear: lockedPlan.planYear,
+              planMonth: lockedPlan.planMonth,
+              totalActualQuantity: actualTotal,
+              daysWithActualCount: daysWithActual.length,
+            },
+          });
+        }
+
+        const changes: EntityFieldChange[] = [
+          {
+            fieldName: 'workshopName',
+            oldValue: workshop
+              ? `${workshop.workshopCode} - ${workshop.name}`
+              : lockedPlan.workshopId,
+            newValue: null,
+          },
+          {
+            fieldName: 'plannedQuantity',
+            oldValue: lockedPlan.plannedQuantity,
+            newValue: null,
+          },
+          {
+            fieldName: 'deletedActualTotal',
+            oldValue: actualTotal,
+            newValue: 0,
+          },
+        ];
+
+        // Chụp toàn bộ các ngày đã có sản lượng thực tế vào vết kiểm toán trước khi xóa
+        for (const d of daysWithActual) {
+          const dateStr = toIsoDateString(d.planDate) ?? '';
+          changes.push({
+            fieldName: `${dateStr}::actualQuantityDay`,
+            oldValue: d.actualQuantity,
+            newValue: null,
+          });
+        }
+
+        await this.auditService.recordEntityChange(manager, {
+          aggregateType: 'ProductionPlan',
+          aggregateId: lockedPlan.id,
+          actorId: actor.id,
+          actorRole: actor.roleCode,
+          targetLabel: label,
+          eventType: AuditEventType.DELETED,
+          reason:
+            actualTotal > 0
+              ? `Xóa kế hoạch đã xác nhận mất toàn bộ dữ liệu sản lượng thực tế xưởng (${actualTotal} sp trong ${daysWithActual.length} ngày)`
+              : 'Xóa kế hoạch sản xuất (chưa phát sinh sản lượng thực tế)',
+          changes,
+        });
+
+        await manager
+          .getRepository(ProductionPlan)
+          .delete({ id: lockedPlan.id });
+
+        return actualTotal;
+      },
+    );
 
     await this.sseService.emitPlanEvent({
       event: 'plans:deleted',
@@ -2132,7 +2266,7 @@ export class ProductionPlansService {
       await dayRepo.save(toSave);
     }
     if (toDeleteIds.length > 0) {
-      await dayRepo.delete({ id: In(toDeleteIds) });
+      await dayRepo.delete({ id: In(toDeleteIds), actualQuantity: 0 });
     }
 
     return changes;

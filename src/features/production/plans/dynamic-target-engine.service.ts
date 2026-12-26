@@ -1,8 +1,4 @@
-import {
-  ConflictException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { AuditEventType } from '../../../common/enums/database.enums';
@@ -51,6 +47,7 @@ export type RecalculatePlanResponse = {
   plan: ProductionPlanView;
   recalculationReport: {
     shortfallDistributed: number;
+    unscheduledQuantity?: number;
     updatedDates: string[];
     skippedLockedDates: string[];
     capacityExceededDays: Array<{
@@ -114,34 +111,22 @@ export class DynamicTargetEngineService {
     dto: RecalculatePlanDto,
     actor: RequestUser,
   ): Promise<RecalculatePlanResponse> {
-    const plan = await this.plansRepo.findOne({ where: { id: planId } });
-    if (!plan) {
-      throw new NotFoundException({
-        code: ErrorCode.PRODUCTION_PLAN_NOT_FOUND,
-        message: 'Không tìm thấy dòng kế hoạch sản xuất.',
-      });
-    }
-    if (
-      dto.rowVersion !== undefined &&
-      Number(plan.rowVersion) !== dto.rowVersion
-    ) {
-      throw new ConflictException({
-        code: ErrorCode.STALE_PLAN_VERSION,
-        message:
-          'Dòng kế hoạch đã bị thay đổi bởi người khác. Vui lòng tải lại.',
-      });
-    }
-
     const todayVN = getTodayVN();
-    const workshop = await this.workshopsRepo.findOne({
-      where: { id: plan.workshopId },
-    });
-    const dailyCapacity = workshop?.dailyCapacity ?? 0;
-    const label = await this.plansService.buildPlanTargetLabel(plan);
 
-    const report = await this.dataSource.transaction(async (manager) => {
+    const txResult = await this.dataSource.transaction(async (manager) => {
+      const plan = await this.plansService.lockPlanOrThrow(
+        manager,
+        planId,
+        dto.rowVersion,
+      );
       const dayRepo = manager.getRepository(ProductionPlanDay);
       const planRepo = manager.getRepository(ProductionPlan);
+      const workshop = await manager
+        .getRepository(Workshop)
+        .findOne({ where: { id: plan.workshopId } });
+      const dailyCapacity = workshop?.dailyCapacity ?? 0;
+      const label = await this.plansService.buildPlanTargetLabel(plan);
+
       const existingDays = await dayRepo.find({
         where: { productionPlanId: plan.id },
       });
@@ -154,14 +139,6 @@ export class DynamicTargetEngineService {
       const cutoffDate = hasTodayActual
         ? todayVN
         : addCalendarDays(todayVN, -1);
-
-      let shortfall = 0;
-      for (const row of existingDays) {
-        const dStr = toIsoDateString(row.planDate) ?? '';
-        if (dStr <= cutoffDate) {
-          shortfall += row.plannedQuantity - row.actualQuantity;
-        }
-      }
 
       const monthEnd = getMonthEndDate(plan.planYear, plan.planMonth);
       const targetEnd = toIsoDateString(plan.endDate) ?? monthEnd;
@@ -187,6 +164,26 @@ export class DynamicTargetEngineService {
           editableDates.push(dStr);
         }
       }
+
+      const editable = new Set(editableDates);
+      let totalActual = 0;
+      let keptFuture = 0;
+      for (const row of existingDays) {
+        const dStr = toIsoDateString(row.planDate) ?? '';
+        totalActual += row.actualQuantity;
+        if (dStr > cutoffDate && !editable.has(dStr)) {
+          keptFuture += row.plannedQuantity;
+        }
+      }
+      const scheduledEditable = editableDates.reduce(
+        (sum, d) => sum + (byDate.get(d)?.plannedQuantity ?? 0),
+        0,
+      );
+      const target = Math.max(
+        0,
+        plan.plannedQuantity - totalActual - keptFuture,
+      );
+      const shortfall = target - scheduledEditable;
 
       const updatedDates: string[] = [];
       const capacityExceededDays: RecalculatePlanResponse['recalculationReport']['capacityExceededDays'] =
@@ -269,27 +266,33 @@ export class DynamicTargetEngineService {
       });
 
       return {
-        shortfallDistributed: shortfall,
-        updatedDates,
-        skippedLockedDates,
-        capacityExceededDays,
+        plan,
+        report: {
+          shortfallDistributed: editableDates.length > 0 ? shortfall : 0,
+          unscheduledQuantity: editableDates.length === 0 ? target : 0,
+          updatedDates,
+          skippedLockedDates,
+          capacityExceededDays,
+        },
       };
     });
 
     await this.sseService.emitPlanEvent({
       event: 'plans:updated',
-      workshopIds: [plan.workshopId],
-      periods: [{ year: plan.planYear, month: plan.planMonth }],
-      planIds: [plan.id],
+      workshopIds: [txResult.plan.workshopId],
+      periods: [
+        { year: txResult.plan.planYear, month: txResult.plan.planMonth },
+      ],
+      planIds: [txResult.plan.id],
       actorId: actor.id,
       timestamp: new Date().toISOString(),
     });
 
     const [hydrated] = await this.plansService.hydratePlansByIds(
-      [plan.id],
+      [txResult.plan.id],
       todayVN,
     );
-    return { plan: hydrated, recalculationReport: report };
+    return { plan: hydrated, recalculationReport: txResult.report };
   }
 
   async forecast(
@@ -524,41 +527,149 @@ export class DynamicTargetEngineService {
     dto: RedistributePlanDto,
     actor: RequestUser,
   ): Promise<RedistributePlanResponse> {
-    const plan = await this.plansRepo.findOne({ where: { id: planId } });
-    if (!plan) {
-      throw new NotFoundException({
-        code: ErrorCode.PRODUCTION_PLAN_NOT_FOUND,
-        message: 'Không tìm thấy dòng kế hoạch sản xuất.',
-      });
-    }
-    if (
-      dto.rowVersion !== undefined &&
-      Number(plan.rowVersion) !== dto.rowVersion
-    ) {
-      throw new ConflictException({
-        code: ErrorCode.STALE_PLAN_VERSION,
-        message: 'Dòng kế hoạch đã được người khác cập nhật. Vui lòng tải lại.',
-      });
-    }
-
     const todayVN = getTodayVN();
     const includeSundays = Boolean(dto.includeSundays);
     const allowSpillover = dto.allowSpillover ?? true;
     const overrideLocked = Boolean(dto.overrideLockedDays);
     const cleanupEmptySpillover = dto.cleanupEmptySpilloverMonths ?? true;
 
-    const label = await this.plansService.buildPlanTargetLabel(plan);
-
     const txResult = await this.dataSource.transaction(async (manager) => {
       const planRepo = manager.getRepository(ProductionPlan);
       const dayRepo = manager.getRepository(ProductionPlanDay);
       const now = new Date();
+
+      const plan = await this.plansService.lockPlanOrThrow(
+        manager,
+        planId,
+        dto.rowVersion,
+      );
+      const label = await this.plansService.buildPlanTargetLabel(plan);
+      const originalPlanQtyBeforeTx = plan.plannedQuantity;
+
+      const affectedSpilloverPlans: RedistributePlanResponse['affectedSpilloverPlans'] =
+        [];
+      const affectedPeriods: Array<{ year: number; month: number }> = [
+        { year: plan.planYear, month: plan.planMonth },
+      ];
+      const affectedPlanIds: string[] = [plan.id];
+
+      // Thu hồi phần đã tràn tự động từ lần redistribute trước (nếu có) trước khi tính lại
+      if (cleanupEmptySpillover) {
+        const previousSpillovers = await planRepo.find({
+          where: { spilloverFromPlanId: plan.id },
+          lock: { mode: 'pessimistic_write' },
+          order: { planYear: 'ASC', planMonth: 'ASC' },
+        });
+        for (const child of previousSpillovers) {
+          const prevSpillQty = child.spilloverQuantity ?? 0;
+          if (prevSpillQty <= 0) continue;
+
+          const childDays = await dayRepo.find({
+            where: { productionPlanId: child.id },
+          });
+          const childActual = childDays.reduce(
+            (sum, d) => sum + d.actualQuantity,
+            0,
+          );
+          const reclaimable = Math.min(
+            prevSpillQty,
+            Math.max(0, child.plannedQuantity - childActual),
+          );
+          if (reclaimable <= 0) continue;
+
+          // Rút lại phần lịch chưa chạy từ cuối tháng về đầu tháng
+          let toReduce = reclaimable;
+          const childDayChanges: EntityFieldChange[] = [];
+          const sortedChildDays = [...childDays].sort((a, b) =>
+            (toIsoDateString(b.planDate) ?? '').localeCompare(
+              toIsoDateString(a.planDate) ?? '',
+            ),
+          );
+          const childDaysToSave: ProductionPlanDay[] = [];
+          for (const cd of sortedChildDays) {
+            if (toReduce <= 0) break;
+            if (cd.isManualOverride && !overrideLocked) continue;
+            if (cd.actualQuantity > 0) continue;
+            const take = Math.min(toReduce, cd.plannedQuantity);
+            if (take > 0) {
+              const oldVal = cd.plannedQuantity;
+              cd.plannedQuantity -= take;
+              toReduce -= take;
+              childDayChanges.push({
+                fieldName: `${toIsoDateString(cd.planDate) ?? ''}::plannedQuantityDay`,
+                oldValue: oldVal,
+                newValue: cd.plannedQuantity,
+              });
+              childDaysToSave.push(cd);
+            }
+          }
+          if (childDaysToSave.length > 0) {
+            await dayRepo.save(childDaysToSave);
+          }
+
+          const oldChildQty = child.plannedQuantity;
+          child.plannedQuantity = Math.max(
+            childActual,
+            child.plannedQuantity - reclaimable,
+          );
+          child.spilloverQuantity = Math.max(0, prevSpillQty - reclaimable);
+          if (child.spilloverQuantity === 0) {
+            child.spilloverFromPlanId = null;
+          }
+          child.rowVersion = Number(child.rowVersion) + 1;
+          child.updatedBy = actor.id;
+          child.updatedAt = now;
+          await planRepo.save(child);
+
+          plan.plannedQuantity += reclaimable;
+
+          const childLabel =
+            await this.plansService.buildPlanTargetLabel(child);
+          await this.auditService.recordEntityChange(manager, {
+            aggregateType: 'ProductionPlan',
+            aggregateId: child.id,
+            actorId: actor.id,
+            actorRole: actor.roleCode,
+            targetLabel: childLabel,
+            eventType: AuditEventType.UPDATED,
+            reason: `Thu hồi phần tràn tự động (${reclaimable} sp) về tháng ${String(plan.planMonth).padStart(2, '0')}/${plan.planYear}`,
+            changes: [
+              {
+                fieldName: 'plannedQuantity',
+                oldValue: oldChildQty,
+                newValue: child.plannedQuantity,
+              },
+              ...childDayChanges,
+            ],
+          });
+
+          affectedSpilloverPlans.push({
+            id: child.id,
+            planYear: child.planYear,
+            planMonth: child.planMonth,
+            action: child.plannedQuantity === 0 ? 'cleared' : 'updated',
+            plannedQuantity: child.plannedQuantity,
+          });
+          affectedPeriods.push({
+            year: child.planYear,
+            month: child.planMonth,
+          });
+          affectedPlanIds.push(child.id);
+        }
+      }
 
       const existingDays = await dayRepo.find({
         where: { productionPlanId: plan.id },
       });
       const byDate = new Map(
         existingDays.map((d) => [toIsoDateString(d.planDate) ?? '', d]),
+      );
+      // Chụp giá trị trước vòng reset để audit ghi chính xác oldValue -> newValue
+      const beforeQtyByDate = new Map(
+        existingDays.map((d) => [
+          toIsoDateString(d.planDate) ?? '',
+          d.plannedQuantity,
+        ]),
       );
 
       const totalActual = existingDays.reduce(
@@ -574,7 +685,10 @@ export class DynamicTargetEngineService {
 
       const monthStart = getMonthStartDate(plan.planYear, plan.planMonth);
       const monthEnd = getMonthEndDate(plan.planYear, plan.planMonth);
-      let effectiveStart = dto.startDate ?? defaultStart;
+      let effectiveStart =
+        dto.startDate && dto.startDate > defaultStart
+          ? dto.startDate
+          : defaultStart;
       if (effectiveStart < monthStart) effectiveStart = monthStart;
 
       // Bảo vệ các ô đã khóa tay trong tương lai (trừ khi overrideLocked = true)
@@ -597,7 +711,6 @@ export class DynamicTargetEngineService {
           ? listWorkingDaysInRange(effectiveStart, monthEnd, includeSundays)
           : [];
 
-      const primaryChanges: EntityFieldChange[] = [];
       const primaryToSave: ProductionPlanDay[] = [];
 
       // Reset các ngày mở khóa >= effectiveStart trước khi rải lại
@@ -629,20 +742,10 @@ export class DynamicTargetEngineService {
 
         if (existing) {
           if (existing.plannedQuantity !== qty) {
-            primaryChanges.push({
-              fieldName: `${dStr}::plannedQuantityDay`,
-              oldValue: existing.plannedQuantity,
-              newValue: qty,
-            });
             existing.plannedQuantity = qty;
             if (!primaryToSave.includes(existing)) primaryToSave.push(existing);
           }
         } else if (qty > 0) {
-          primaryChanges.push({
-            fieldName: `${dStr}::plannedQuantityDay`,
-            oldValue: 0,
-            newValue: qty,
-          });
           const created = dayRepo.create({
             productionPlanId: plan.id,
             planDate: dStr,
@@ -659,12 +762,263 @@ export class DynamicTargetEngineService {
         await dayRepo.save(primaryToSave);
       }
 
+      // So sánh snapshot trước reset với trạng thái cuối để lập audit chính xác
+      const primaryChanges: EntityFieldChange[] = [];
+      const allPrimaryDates = new Set([
+        ...beforeQtyByDate.keys(),
+        ...byDate.keys(),
+      ]);
+      for (const dStr of [...allPrimaryDates].sort()) {
+        const oldVal = beforeQtyByDate.get(dStr) ?? 0;
+        const newVal = byDate.get(dStr)?.plannedQuantity ?? 0;
+        if (oldVal !== newVal) {
+          primaryChanges.push({
+            fieldName: `${dStr}::plannedQuantityDay`,
+            oldValue: oldVal,
+            newValue: newVal,
+          });
+        }
+      }
+
       if (lastDateInPrimary) {
         const prevStart = toIsoDateString(plan.startDate);
         if (!prevStart || lastDateInPrimary >= prevStart) {
           plan.endDate = lastDateInPrimary;
         }
       }
+
+      let monthlyWarning: MonthlyOverflowWarning | null = null;
+      let totalSpilled = 0;
+
+      // Xử lý tràn tháng (Spillover tối đa 6 tháng tính từ tháng hiện tại hoặc tháng kế hoạch)
+      if (remaining > 0 && !allowSpillover) {
+        monthlyWarning = {
+          code: 'MONTHLY_OVERFLOW',
+          unallocatedQuantity: remaining,
+          message: `Còn dư ${remaining} sản phẩm không thể rải hết trong tháng ${String(plan.planMonth).padStart(2, '0')}/${plan.planYear} với mức ${dto.dailyTarget} sp/ngày. Hãy bật Tràn tháng hoặc tăng năng suất.`,
+        };
+      } else if (remaining > 0 && allowSpillover) {
+        const todayYear = Number(todayVN.slice(0, 4));
+        const todayMonth = Number(todayVN.slice(5, 7));
+        const planYmKey = plan.planYear * 12 + plan.planMonth;
+        const todayYmKey = todayYear * 12 + todayMonth;
+        const baseYear = planYmKey >= todayYmKey ? plan.planYear : todayYear;
+        const baseMonth = planYmKey >= todayYmKey ? plan.planMonth : todayMonth;
+        const startStep = planYmKey >= todayYmKey ? 1 : 0;
+
+        let attemptedFutureMonths = 0;
+        for (
+          let step = startStep;
+          attemptedFutureMonths < MAX_SPILLOVER_MONTHS && remaining > 0;
+          step++
+        ) {
+          const next = getNextYearMonth(baseYear, baseMonth, step);
+          if (next.year === plan.planYear && next.month === plan.planMonth) {
+            continue;
+          }
+          const nextMonthStart = getMonthStartDate(next.year, next.month);
+          const nextEnd = getMonthEndDate(next.year, next.month);
+          if (nextEnd < defaultStart) continue;
+          attemptedFutureMonths++;
+
+          const nextStart =
+            nextMonthStart < defaultStart ? defaultStart : nextMonthStart;
+          const nextWorkingDates = listWorkingDaysInRange(
+            nextStart,
+            nextEnd,
+            includeSundays,
+          );
+          if (nextWorkingDates.length === 0) continue;
+
+          let spillPlan = await planRepo.findOne({
+            where: {
+              productId: plan.productId,
+              workshopId: plan.workshopId,
+              planYear: next.year,
+              planMonth: next.month,
+            },
+            lock: { mode: 'pessimistic_write' },
+          });
+
+          const existingSpillDays = spillPlan
+            ? await dayRepo.find({
+                where: { productionPlanId: spillPlan.id },
+              })
+            : [];
+          const spillByDate = new Map(
+            existingSpillDays.map((d) => [
+              toIsoDateString(d.planDate) ?? '',
+              d,
+            ]),
+          );
+
+          const spillEntries: Array<{ planDate: string; qty: number }> = [];
+          for (const dStr of nextWorkingDates) {
+            if (remaining <= 0) break;
+            const existing = spillByDate.get(dStr);
+            if (existing?.isManualOverride && !overrideLocked) continue;
+            if ((existing?.actualQuantity ?? 0) > 0) continue;
+
+            const room = Math.max(
+              0,
+              dto.dailyTarget - (existing?.plannedQuantity ?? 0),
+            );
+            const qty = Math.min(remaining, room);
+            if (qty === 0) continue;
+            remaining -= qty;
+            spillEntries.push({ planDate: dStr, qty });
+          }
+
+          if (spillEntries.length === 0) continue;
+
+          const allocatedThisMonth = spillEntries.reduce(
+            (sum, e) => sum + e.qty,
+            0,
+          );
+          const spillStartDate = spillEntries[0].planDate;
+          const spillEndDate = spillEntries[spillEntries.length - 1].planDate;
+          const isCreated = !spillPlan;
+          const oldSpillPlanQty = spillPlan ? spillPlan.plannedQuantity : null;
+
+          if (!spillPlan) {
+            spillPlan = await planRepo.save(
+              planRepo.create({
+                productId: plan.productId,
+                workshopId: plan.workshopId,
+                planYear: next.year,
+                planMonth: next.month,
+                plannedQuantity: allocatedThisMonth,
+                startDate: spillStartDate,
+                endDate: spillEndDate,
+                note: `Tràn tự động từ tháng ${String(plan.planMonth).padStart(2, '0')}/${plan.planYear}`,
+                spilloverFromPlanId: plan.id,
+                spilloverQuantity: allocatedThisMonth,
+                rowVersion: 1,
+                createdBy: actor.id,
+                updatedBy: actor.id,
+                createdAt: now,
+                updatedAt: now,
+              }),
+            );
+          } else {
+            const oldStart = toIsoDateString(spillPlan.startDate);
+            const oldEnd = toIsoDateString(spillPlan.endDate);
+            spillPlan.plannedQuantity += allocatedThisMonth;
+            spillPlan.startDate =
+              !oldStart || spillStartDate < oldStart
+                ? spillStartDate
+                : oldStart;
+            spillPlan.endDate =
+              !oldEnd || spillEndDate > oldEnd ? spillEndDate : oldEnd;
+            spillPlan.spilloverFromPlanId = plan.id;
+            spillPlan.spilloverQuantity =
+              (spillPlan.spilloverQuantity ?? 0) + allocatedThisMonth;
+            spillPlan.rowVersion = Number(spillPlan.rowVersion) + 1;
+            spillPlan.updatedBy = actor.id;
+            spillPlan.updatedAt = now;
+            await planRepo.save(spillPlan);
+          }
+
+          const spillToSave: ProductionPlanDay[] = [];
+          const spillDayChanges: EntityFieldChange[] = [];
+          for (const entry of spillEntries) {
+            const existing = spillByDate.get(entry.planDate);
+            if (existing) {
+              const oldQty = existing.plannedQuantity;
+              existing.plannedQuantity += entry.qty;
+              if (overrideLocked) existing.isManualOverride = false;
+              spillDayChanges.push({
+                fieldName: `${entry.planDate}::plannedQuantityDay`,
+                oldValue: oldQty,
+                newValue: existing.plannedQuantity,
+              });
+              spillToSave.push(existing);
+            } else {
+              spillDayChanges.push({
+                fieldName: `${entry.planDate}::plannedQuantityDay`,
+                oldValue: 0,
+                newValue: entry.qty,
+              });
+              spillToSave.push(
+                dayRepo.create({
+                  productionPlanId: spillPlan.id,
+                  planDate: entry.planDate,
+                  plannedQuantity: entry.qty,
+                  actualQuantity: 0,
+                  isManualOverride: false,
+                }),
+              );
+            }
+          }
+          if (spillToSave.length > 0) await dayRepo.save(spillToSave);
+
+          const spillLabel =
+            await this.plansService.buildPlanTargetLabel(spillPlan);
+          await this.auditService.recordEntityChange(manager, {
+            aggregateType: 'ProductionPlan',
+            aggregateId: spillPlan.id,
+            actorId: actor.id,
+            actorRole: actor.roleCode,
+            targetLabel: spillLabel,
+            eventType: isCreated
+              ? AuditEventType.CREATED
+              : AuditEventType.UPDATED,
+            reason: `Nhận tràn tự động ${allocatedThisMonth} sp từ tháng ${String(plan.planMonth).padStart(2, '0')}/${plan.planYear}`,
+            changes: [
+              {
+                fieldName: 'plannedQuantity',
+                oldValue: oldSpillPlanQty,
+                newValue: spillPlan.plannedQuantity,
+              },
+              ...spillDayChanges,
+            ],
+          });
+
+          totalSpilled += allocatedThisMonth;
+
+          const prevIdx = affectedSpilloverPlans.findIndex(
+            (p) => p.id === spillPlan!.id,
+          );
+          const summaryItem = {
+            id: spillPlan.id,
+            planYear: next.year,
+            planMonth: next.month,
+            action: isCreated ? ('created' as const) : ('updated' as const),
+            plannedQuantity: spillPlan.plannedQuantity,
+          };
+          if (prevIdx >= 0) {
+            affectedSpilloverPlans[prevIdx] = summaryItem;
+          } else {
+            affectedSpilloverPlans.push(summaryItem);
+            affectedPeriods.push({ year: next.year, month: next.month });
+            affectedPlanIds.push(spillPlan.id);
+          }
+        }
+
+        if (remaining > 0) {
+          monthlyWarning = {
+            code: 'MONTHLY_OVERFLOW',
+            unallocatedQuantity: remaining,
+            message: `Đã tràn tối đa ${MAX_SPILLOVER_MONTHS} tháng nhưng vẫn còn dư ${remaining} sản phẩm. Hãy tăng năng suất/ngày hoặc chia sang xưởng khác.`,
+          };
+        }
+      }
+
+      if (totalSpilled > 0) {
+        plan.plannedQuantity = Math.max(
+          totalActual,
+          plan.plannedQuantity - totalSpilled,
+        );
+      }
+
+      if (plan.plannedQuantity !== originalPlanQtyBeforeTx) {
+        primaryChanges.unshift({
+          fieldName: 'plannedQuantity',
+          oldValue: originalPlanQtyBeforeTx,
+          newValue: plan.plannedQuantity,
+        });
+      }
+
       plan.rowVersion = Number(plan.rowVersion) + 1;
       plan.updatedBy = actor.id;
       plan.updatedAt = now;
@@ -681,184 +1035,8 @@ export class DynamicTargetEngineService {
         changes: primaryChanges,
       });
 
-      const affectedSpilloverPlans: RedistributePlanResponse['affectedSpilloverPlans'] =
-        [];
-      const affectedPeriods: Array<{ year: number; month: number }> = [
-        { year: plan.planYear, month: plan.planMonth },
-      ];
-      const affectedPlanIds: string[] = [plan.id];
-      let monthlyWarning: MonthlyOverflowWarning | null = null;
-
-      // Xử lý tràn tháng (Spillover tối đa 6 tháng, hỗ trợ vượt năm 12 -> 01)
-      if (remaining > 0 && !allowSpillover) {
-        monthlyWarning = {
-          code: 'MONTHLY_OVERFLOW',
-          unallocatedQuantity: remaining,
-          message: `Còn dư ${remaining} sản phẩm không thể rải hết trong tháng ${String(plan.planMonth).padStart(2, '0')}/${plan.planYear} với mức ${dto.dailyTarget} sp/ngày. Hãy bật Tràn tháng hoặc tăng năng suất.`,
-        };
-      } else if (remaining > 0 && allowSpillover) {
-        for (
-          let step = 1;
-          step <= MAX_SPILLOVER_MONTHS && remaining > 0;
-          step++
-        ) {
-          const next = getNextYearMonth(plan.planYear, plan.planMonth, step);
-          const nextStart = getMonthStartDate(next.year, next.month);
-          const nextEnd = getMonthEndDate(next.year, next.month);
-          const nextWorkingDates = listWorkingDaysInRange(
-            nextStart,
-            nextEnd,
-            includeSundays,
-          );
-
-          let spillPlan = await planRepo.findOne({
-            where: {
-              productId: plan.productId,
-              workshopId: plan.workshopId,
-              planYear: next.year,
-              planMonth: next.month,
-            },
-          });
-
-          const isCreated = !spillPlan;
-          let allocatedThisMonth = 0;
-          const spillEntries: Array<{ planDate: string; qty: number }> = [];
-
-          for (const dStr of nextWorkingDates) {
-            if (remaining <= 0) break;
-            const qty = Math.min(remaining, dto.dailyTarget);
-            remaining -= qty;
-            allocatedThisMonth += qty;
-            spillEntries.push({ planDate: dStr, qty });
-          }
-
-          if (allocatedThisMonth === 0) break;
-
-          const spillStartDate = spillEntries[0].planDate;
-          const spillEndDate = spillEntries[spillEntries.length - 1].planDate;
-
-          if (!spillPlan) {
-            spillPlan = await planRepo.save(
-              planRepo.create({
-                productId: plan.productId,
-                workshopId: plan.workshopId,
-                planYear: next.year,
-                planMonth: next.month,
-                plannedQuantity: allocatedThisMonth,
-                startDate: spillStartDate,
-                endDate: spillEndDate,
-                note: `Tràn tự động từ tháng ${String(plan.planMonth).padStart(2, '0')}/${plan.planYear}`,
-                rowVersion: 1,
-                createdBy: actor.id,
-                updatedBy: actor.id,
-                createdAt: now,
-                updatedAt: now,
-              }),
-            );
-          } else {
-            spillPlan.plannedQuantity = Math.max(
-              spillPlan.plannedQuantity,
-              allocatedThisMonth,
-            );
-            spillPlan.startDate = spillStartDate;
-            spillPlan.endDate = spillEndDate;
-            spillPlan.rowVersion = Number(spillPlan.rowVersion) + 1;
-            spillPlan.updatedBy = actor.id;
-            spillPlan.updatedAt = now;
-            await planRepo.save(spillPlan);
-          }
-
-          const existingSpillDays = await dayRepo.find({
-            where: { productionPlanId: spillPlan.id },
-          });
-          const spillByDate = new Map(
-            existingSpillDays.map((d) => [
-              toIsoDateString(d.planDate) ?? '',
-              d,
-            ]),
-          );
-          const spillToSave: ProductionPlanDay[] = [];
-
-          for (const entry of spillEntries) {
-            const existing = spillByDate.get(entry.planDate);
-            if (existing) {
-              if (!existing.isManualOverride || overrideLocked) {
-                existing.plannedQuantity = entry.qty;
-                spillToSave.push(existing);
-              }
-            } else {
-              spillToSave.push(
-                dayRepo.create({
-                  productionPlanId: spillPlan.id,
-                  planDate: entry.planDate,
-                  plannedQuantity: entry.qty,
-                  actualQuantity: 0,
-                  isManualOverride: false,
-                }),
-              );
-            }
-          }
-          if (spillToSave.length > 0) await dayRepo.save(spillToSave);
-
-          affectedSpilloverPlans.push({
-            id: spillPlan.id,
-            planYear: next.year,
-            planMonth: next.month,
-            action: isCreated ? 'created' : 'updated',
-            plannedQuantity: spillPlan.plannedQuantity,
-          });
-          affectedPeriods.push({ year: next.year, month: next.month });
-          affectedPlanIds.push(spillPlan.id);
-        }
-
-        if (remaining > 0) {
-          monthlyWarning = {
-            code: 'MONTHLY_OVERFLOW',
-            unallocatedQuantity: remaining,
-            message: `Đã tràn tối đa ${MAX_SPILLOVER_MONTHS} tháng nhưng vẫn còn dư ${remaining} sản phẩm. Hãy tăng năng suất/ngày hoặc chia sang xưởng khác.`,
-          };
-        }
-      } else if (remaining === 0 && cleanupEmptySpillover) {
-        // Dọn tháng tràn kế tiếp nếu không có actual và trước đó chỉ là tháng tràn tự động
-        const next = getNextYearMonth(plan.planYear, plan.planMonth, 1);
-        const nextPlan = await planRepo.findOne({
-          where: {
-            productId: plan.productId,
-            workshopId: plan.workshopId,
-            planYear: next.year,
-            planMonth: next.month,
-          },
-        });
-        if (nextPlan && nextPlan.note?.startsWith('Tràn tự động từ tháng')) {
-          const nextDays = await dayRepo.find({
-            where: { productionPlanId: nextPlan.id },
-          });
-          const nextActual = nextDays.reduce(
-            (sum, d) => sum + d.actualQuantity,
-            0,
-          );
-          if (nextActual === 0) {
-            for (const nd of nextDays) nd.plannedQuantity = 0;
-            if (nextDays.length > 0) await dayRepo.save(nextDays);
-            nextPlan.plannedQuantity = 0;
-            nextPlan.rowVersion = Number(nextPlan.rowVersion) + 1;
-            nextPlan.updatedBy = actor.id;
-            nextPlan.updatedAt = now;
-            await planRepo.save(nextPlan);
-            affectedSpilloverPlans.push({
-              id: nextPlan.id,
-              planYear: next.year,
-              planMonth: next.month,
-              action: 'cleared',
-              plannedQuantity: 0,
-            });
-            affectedPeriods.push({ year: next.year, month: next.month });
-            affectedPlanIds.push(nextPlan.id);
-          }
-        }
-      }
-
       return {
+        plan,
         affectedSpilloverPlans,
         affectedPeriods,
         affectedPlanIds,
@@ -868,7 +1046,7 @@ export class DynamicTargetEngineService {
 
     await this.sseService.emitPlanEvent({
       event: 'plans:redistributed',
-      workshopIds: [plan.workshopId],
+      workshopIds: [txResult.plan.workshopId],
       periods: txResult.affectedPeriods,
       planIds: txResult.affectedPlanIds,
       actorId: actor.id,
@@ -876,7 +1054,7 @@ export class DynamicTargetEngineService {
     });
 
     const [primaryPlan] = await this.plansService.hydratePlansByIds(
-      [plan.id],
+      [txResult.plan.id],
       todayVN,
     );
 

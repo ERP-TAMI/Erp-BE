@@ -31,8 +31,17 @@ describe('ProductionPlansService (PO eligibility & 2-step delete guard)', () => 
     days?: Array<Record<string, unknown>>;
   }) {
     const mockDelete = jest.fn().mockResolvedValue({});
+    const mockPlanRepo = {
+      findOne: jest.fn().mockResolvedValue(overrides.plan ?? null),
+      delete: mockDelete,
+    };
+    const mockDayRepo = {
+      find: jest.fn().mockResolvedValue(overrides.days ?? []),
+    };
     const mockManager = {
-      getRepository: jest.fn().mockReturnValue({ delete: mockDelete }),
+      getRepository: jest.fn((entity: { name?: string }) =>
+        entity?.name === 'ProductionPlanDay' ? mockDayRepo : mockPlanRepo,
+      ),
     };
     const dataSource = {
       transaction: jest.fn(async (cb: (m: unknown) => Promise<unknown>) =>
