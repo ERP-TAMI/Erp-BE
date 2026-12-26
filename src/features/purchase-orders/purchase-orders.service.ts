@@ -49,6 +49,7 @@ import {
 } from '../production/entities';
 import { UpdateStyleProductionDocDto } from '../production/dto/update-style-production-doc.dto';
 import { Bom } from '../boms/entities/Bom.entity';
+import { ProductionPlan } from '../production/entities/ProductionPlan.entity';
 import { Document } from '../documents/entities/Document.entity';
 import { DocumentVersion } from '../documents/entities/DocumentVersion.entity';
 import { Customer } from '../master-data/entities/Customer.entity';
@@ -3457,6 +3458,15 @@ export class PurchaseOrdersService {
       if (bom) {
         throw new ConflictException('Sản phẩm đã có NPL, không thể xóa.');
       }
+      // production_plans.product_id là ON DELETE RESTRICT — chặn rõ ràng trả 409 thay vì 500.
+      const planCount = await manager.count(ProductionPlan, {
+        where: { productId },
+      });
+      if (planCount > 0) {
+        throw new ConflictException(
+          `Sản phẩm đã có ${planCount} kế hoạch sản xuất, không thể xóa. Vui lòng xóa kế hoạch trước.`,
+        );
+      }
       await this.deleteProductCascade(manager, productId);
       await this.recordAudit(manager, actor, {
         aggregateType: AUDIT_TYPE.PRODUCT,
@@ -3501,6 +3511,15 @@ export class PurchaseOrdersService {
           );
           throw new ConflictException(
             `Sản phẩm ${owner?.productCode ?? ''} đã có NPL, không thể xóa đơn hàng PO.`,
+          );
+        }
+        const linkedPlan = await manager.findOne(ProductionPlan, {
+          where: { productId: In(products.map((p) => p.id)) },
+        });
+        if (linkedPlan) {
+          const owner = products.find((p) => p.id === linkedPlan.productId);
+          throw new ConflictException(
+            `Sản phẩm ${owner?.productCode ?? ''} đã có kế hoạch sản xuất, không thể xóa đơn hàng PO. Vui lòng xóa kế hoạch trước.`,
           );
         }
       }

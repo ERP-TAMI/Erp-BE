@@ -1,6 +1,8 @@
-import { Controller, Get, Query } from '@nestjs/common';
+import { Controller, Get, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOkResponse, ApiTags } from '@nestjs/swagger';
+import { Request } from 'express';
 import { Auth } from '../../common/decorators/auth.decorator';
+import { RequestUser } from '../auth/jwt-payload.type';
 import { DashboardSummaryQueryDto } from './dto/dashboard-summary-query.dto';
 import { ManagementDashboardSummaryDto } from './dto/management-dashboard-summary.dto';
 import { ManagementDashboardService } from './management-dashboard.service';
@@ -22,8 +24,9 @@ export class ManagementDashboardController {
   @ApiOkResponse({ type: ManagementDashboardSummaryDto })
   getSummary(
     @Query() query: DashboardSummaryQueryDto,
+    @Req() req: Request & { user: RequestUser },
   ): Promise<ManagementDashboardSummaryDto> {
-    return this.managementDashboardService.getSummary(query);
+    return this.managementDashboardService.getSummary(query, req.user);
   }
 
   @Get('purchase-orders')

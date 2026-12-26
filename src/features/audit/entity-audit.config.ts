@@ -262,6 +262,30 @@ export const ENTITY_AUDIT_CONFIG: Record<string, EntityAuditConfig> = {
       },
     },
   },
+  ProductionPlan: {
+    fieldLabels: {
+      workshopId: 'Xưởng sản xuất',
+      workshopName: 'Xưởng sản xuất',
+      planMonth: 'Tháng kế hoạch',
+      planYear: 'Năm kế hoạch',
+      plannedQuantity: 'SL kế hoạch ban đầu',
+      startDate: 'Ngày bắt đầu',
+      endDate: 'Ngày kết thúc',
+      note: 'Ghi chú',
+      plannedQuantityDay: 'Kế hoạch ngày',
+      actualQuantityDay: 'Thực tế ngày',
+      isManualOverrideDay: 'Khóa tay ngày',
+      transferredOutQuantity: 'SL chuyển đi',
+      transferredInQuantity: 'SL nhận chuyển',
+      deletedActualTotal: 'Tổng SL thực tế bị xóa',
+      actualUnlockUntil: 'Hạn mở khóa chấm bù NVKH',
+    },
+  },
+  UserWorkshopAssignment: {
+    fieldLabels: {
+      workshopNames: 'Danh sách xưởng phụ trách',
+    },
+  },
 };
 
 /**
@@ -333,6 +357,8 @@ const HISTORY_VIEW_PERMISSIONS: Record<string, string | null> = {
   Bom: null,
   BomRevision: null,
   BomTimeline: null,
+  ProductionPlan: 'production_plans.view',
+  UserWorkshopAssignment: 'production_plans.assignments.manage',
   User: 'system.users.manage',
 };
 
